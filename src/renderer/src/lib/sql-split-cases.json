@@ -54,5 +54,13 @@
       "SELECT /* ; */ 1",
       "SELECT 2 -- ;"
     ]
+  },
+  {
+    "why": "U+0085 (NEL) is whitespace to the engine, around and between statements",
+    "sql": "\u0085SELECT 1;\u0085SELECT 2\u0085",
+    "statements": [
+      "SELECT 1",
+      "SELECT 2"
+    ]
   }
 ]
