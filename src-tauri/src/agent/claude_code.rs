@@ -138,6 +138,17 @@ pub async fn run(
     })
     .to_string();
     let allowed = format!("mcp__{}", super::mcp::SERVER_NAME);
+    // The system prompt goes in a file: with the SQL guide it is longer than
+    // a Windows command line may be (32,767 characters, os error 206). One
+    // file for every conversation, rewritten only when the prompt changed, through
+    // a rename so that a run reading it never sees half a file
+    let prompt_file = args.workdir.join("system-prompt.md");
+    if std::fs::read_to_string(&prompt_file).ok().as_deref() != Some(args.system_prompt) {
+        let part = args.workdir.join(format!("system-prompt-{conversation_id}.part"));
+        std::fs::write(&part, args.system_prompt)
+            .and_then(|_| std::fs::rename(&part, &prompt_file))
+            .map_err(|e| t("errors.startClaudeCode", &[("error", &e)]))?;
+    }
     let mut cmd = tokio::process::Command::from(command(args.claude));
     cmd.current_dir(args.workdir)
         .args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"])
@@ -146,7 +157,8 @@ pub async fn run(
         .args(["--tools", ""])
         .args(["--mcp-config", &mcp_config, "--strict-mcp-config"])
         .args(["--allowedTools", &allowed])
-        .args(["--system-prompt", args.system_prompt]);
+        .arg("--system-prompt-file")
+        .arg(&prompt_file);
     if let Some(id) = args.resume {
         cmd.args(["--resume", id]);
     }
