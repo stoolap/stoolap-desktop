@@ -56,6 +56,10 @@ Features:
 - Full range of 64-bit floating-point values
 - Support for scientific notation
 
+### Writing numbers
+
+A number is written as decimal digits, with an optional fraction (`1.5`) and an optional exponent (`1e3`, `2E+7`, `1.5e-3`); a sign is an operator before it. A number with a fraction or an exponent is FLOAT, one without is INTEGER. A character a name may continue with (a letter or digit of any script, `_` or `$`) written right after a number is an error that names the whole text, such as `invalid number: 0x1F` or `invalid number: 1_000`, so hexadecimal, binary and digit separators are not read as numbers. Put a space between a number and a name: `SELECT 1 x` names the column `x`.
+
 ### TEXT
 
 UTF-8 encoded string values:
@@ -322,8 +326,9 @@ SELECT CAST(42 AS TEXT);
 SELECT CAST('42' AS INTEGER);
 SELECT CAST('2023-01-01' AS TIMESTAMP);
 
--- Implicit conversion
-SELECT '42' + 1;  -- Converts '42' to INTEGER
+-- No implicit conversion: arithmetic takes numbers
+SELECT '42' + 1;                   -- error: arithmetic needs INTEGER or FLOAT, got TEXT
+SELECT CAST('42' AS INTEGER) + 1;  -- 43
 ```
 
 More details on type conversions can be found in the dedicated [CAST Operations]({% link _docs/sql-features/cast-operations.md %}) documentation.
@@ -393,7 +398,7 @@ Based on implementation details in the code:
 
 - INTEGER and BOOLEAN types are stored efficiently with native Rust types
 - TEXT strings use UTF-8 encoding for maximum compatibility
-- TIMESTAMP values are stored as Unix time with nanosecond precision
+- TIMESTAMP values are stored in 8 bytes: nanoseconds from 1680 to 2254, microseconds in the other years from 0000 to 9999
 - JSON values are validated on insert but stored as string representation
 - VECTOR values are stored as packed little-endian f32 bytes for zero-copy distance computation
 - Row data is compressed using LZ4 in snapshots for compact storage

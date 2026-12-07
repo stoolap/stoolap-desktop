@@ -114,10 +114,12 @@ Update users SET email = 'new@example.com'
     PkKey
 ```
 
-Any other UPDATE or DELETE shows its clauses:
+Any other UPDATE or DELETE shows the rows it reads as a SELECT of its WHERE shows them: a primary key range or IN list, or an index, under an `IndexScan` line, else a `SeqScan`. A parameter counts as the value it is bound to, as in a run, except a LIKE pattern: `name LIKE $1` shows `LIKE prefix, if the bound pattern has one`, since a run whose pattern starts with `%` does not take that read; the `Paths:` line of EXPLAIN ANALYZE shows the read the run took. A WHERE whose subquery gives the keys shows `Scan` and `read chosen per run, over its sets`, as a SELECT does: each run picks its read once the subquery's rows are known. Every row it reads is judged by the whole WHERE, sealed rows included:
 
 ```sql
 EXPLAIN UPDATE users SET name = 'x' WHERE email = 'a';
+EXPLAIN DELETE FROM users WHERE id BETWEEN 10 AND 20;
+EXPLAIN DELETE FROM users WHERE name = 'x';
 ```
 
 Output:
@@ -126,7 +128,15 @@ plan
 ----
 UPDATE users
   Set: 1 column(s)
-  Filter: (email = 'a')
+  IndexScan users (email = 'a')
+    Index unique_users_email (email =)
+
+DELETE FROM users
+  IndexScan users id BETWEEN 10 AND 20
+    Index __pk_users_id (id range)
+
+DELETE FROM users
+  SeqScan users (name = 'x')
 ```
 
 ### Index Scan
@@ -197,6 +207,10 @@ Project id, name, category, value
       Index idx_value (value range)
 ```
 
+An `IndexGet` run reads the rows sealed to volumes through each volume's side file for the index, and the rows not sealed yet through the index itself. It takes the read after `else` inside a transaction, under snapshot isolation, while a commit is publishing to the table, when the key holds more than 256 rows or more than one row in twenty of a volume, when a volume has no side file for the index (one sealed before the index was made, until `PRAGMA INDEX_BACKFILL` builds it), and, for `by the fewest of`, whenever the table holds sealed rows. When a run takes the read after `else`, `PRAGMA INDEX_READ_STATS` counts each volume's side file decision once, the one that read makes; pages the run read before it declined may be read again.
+
+A `<>` on a column a B-tree index holds shows `<> as two ranges, if the value holds most rows`. Each run counts in the index the rows that hold the value and the rows on either side of it: when the value holds at least as many, the run reads the two ranges around it, otherwise it scans. So `status <> 'done'` reads the few rows that are not done, and `status <> 'open'`, with few rows open, scans. The `Paths:` line of EXPLAIN ANALYZE shows which one the run took. A Hash, Bitmap or BOOLEAN index is not read for a `<>`.
+
 An OR whose operands an index reads only some of is read by every row, unless a LIMIT stops the read: then the indexed operands are read first, and a scan finds the rest only if they do not fill it. The plan shows both:
 
 ```sql
@@ -243,7 +257,7 @@ Aggregate MAX(id)
   else SeqScan products
 ```
 
-With a WHERE, the table computes the calls over the rows the WHERE passes (`StorageFiltered`) when its volumes can; otherwise the rows are read by the scan after `else`, through the indexes the WHERE can use:
+With a WHERE, the table computes the calls over the rows the WHERE passes (`StorageFiltered`) when its volumes can: the WHERE is an AND of comparisons of a column with a value, of two columns that are numbers or timestamps, such as `b > a`, or of arithmetic over number columns, such as `value * stock > 100`. Otherwise the rows are read by the scan after `else`, through the indexes the WHERE can use:
 
 ```sql
 EXPLAIN SELECT SUM(value) FROM products WHERE value > 15;
@@ -259,9 +273,24 @@ Aggregate SUM(value)
     Index idx_value (value range)
 ```
 
+The table also computes COUNT, SUM, AVG, MIN and MAX of an expression over the table's unqualified columns, such as `SUM(value * stock)`, `SUM(ABS(value))` or `COUNT(CASE WHEN stock > 0 THEN 1 END)`: arithmetic, functions, CASE and CAST, numbers and parameters, anything that gives the same value for the same row. It runs the expression as the statement would, so the values and errors are the same. A call with DISTINCT or FILTER, a correlated subquery, or a function that draws a new value per call or per statement, such as `RANDOM()` or `NOW()`, is left to the rows the scan reads. Without a WHERE such a call shows `StorageFiltered` with no condition, since the statistics cannot answer it:
+
+```sql
+EXPLAIN SELECT SUM(value * stock) FROM products;
+```
+
+Output:
+```
+plan
+----
+Aggregate SUM(value * stock)
+  StorageFiltered products
+  else SeqScan products
+```
+
 ### Aggregation
 
-A GROUP BY of one column with no WHERE shows its groups after `by`. The table computes the groups itself when it can (`StorageGrouped`); groups read in the order of the column's index, each by its rows, stop once a LIMIT's groups pass the HAVING (`SortedStream`); otherwise every row is read and grouped. A HAVING naming no column but the group's judges the groups the table computes when the index walk does not take it:
+A GROUP BY of one column or of several plain columns shows its groups after `by`. The table computes the groups itself when it can (`StorageGrouped`), with a WHERE over the rows the WHERE passes; the groups of one column read in the order of its index, each by its rows, stop once a LIMIT's groups pass the HAVING (`SortedStream`); otherwise every row is read and grouped. The table computes COUNT, SUM, AVG, MIN and MAX of a column or of an expression over columns, and FIRST and LAST of a number, timestamp or boolean column by one ORDER BY column that is a number or a timestamp, such as `FIRST(price ORDER BY ts)`. A HAVING naming no column but the group columns judges the groups the table computes when the index walk does not take it:
 
 ```sql
 EXPLAIN SELECT category, SUM(value) FROM products GROUP BY category;
@@ -292,7 +321,22 @@ Having (SUM(value) > 100)
     else SeqScan products
 ```
 
-Any other grouping over one table, with a WHERE, several keys, expressions, ROLLUP, CUBE or GROUPING SETS, groups the rows its read passes, and a HAVING without GROUP BY judges the one row:
+Several group columns are named in their order:
+
+```sql
+EXPLAIN SELECT category, name, SUM(value) FROM products GROUP BY category, name;
+```
+
+Output:
+```
+plan
+----
+Aggregate category, name, SUM(value) by category, name
+  StorageGrouped products (category, name)
+  else SeqScan products
+```
+
+With a WHERE, the WHERE follows the group columns; the rows are read by the scan after `else` when the volumes cannot compute the groups:
 
 ```sql
 EXPLAIN SELECT category, SUM(value) FROM products WHERE value > 0 GROUP BY category;
@@ -303,6 +347,22 @@ Output:
 plan
 ----
 Aggregate category, SUM(value) by category
+  StorageGrouped products (category) (value > 0)
+  else IndexScan products (value > 0)
+    Index idx_value (value range)
+```
+
+Any other grouping over one table, with an expression among its keys, ROLLUP, CUBE or GROUPING SETS, groups the rows its read passes, and a HAVING without GROUP BY judges the one row:
+
+```sql
+EXPLAIN SELECT category, SUM(value) FROM products WHERE value > 0 GROUP BY category, LOWER(name);
+```
+
+Output:
+```
+plan
+----
+Aggregate category, SUM(value) by category, LOWER(name)
   IndexScan products (value > 0)
     Index idx_value (value range)
 ```
@@ -336,15 +396,16 @@ plan
 DistinctOn category
   Sort category ASC, SUM(value) DESC
     Aggregate category, name, SUM(value) by category, name
-      SeqScan products
+      StorageGrouped products (category, name)
+      else SeqScan products
 ```
 
 A window that names a `WINDOW` definition shows as the `Window` step any window does, `Window RANK() OVER w`. A grouped statement with a subquery prints the format of the path that runs it.
 
-An aggregate over a view, a CTE, a derived table, a VALUES list or a table function groups the rows its source gives, read once, with the source's plan under it:
+An aggregate over a view, a CTE, a derived table, a VALUES list or a table function groups the rows its source gives, read once, with the source's plan under it (a derived table that only names columns and filters is read as its table instead, as [Views, CTEs and Derived Tables](#views-ctes-and-derived-tables) shows):
 
 ```sql
-EXPLAIN SELECT category, COUNT(*) FROM (SELECT category FROM products WHERE value > 0) p GROUP BY category;
+EXPLAIN SELECT category, COUNT(*) FROM (SELECT DISTINCT category, name FROM products WHERE value > 0) p GROUP BY category;
 ```
 
 Output:
@@ -353,8 +414,9 @@ plan
 ----
 Aggregate category, COUNT(*) by category
   Derived p
-    Project category
-      IndexScan products (value > 0)
+    Aggregate category, name by category, name
+      StorageGrouped products (category, name) (value > 0)
+      else IndexScan products (value > 0)
         Index idx_value (value range)
 ```
 
@@ -363,7 +425,7 @@ Aggregate category, COUNT(*) by category
 A statement over a view, a CTE, a derived table, a VALUES list or a table function reads the rows its source gives and judges each by the whole WHERE, shown after the source's name. The plan of the statement the rows come from is indented under it, in the format of the path that runs it:
 
 ```sql
-EXPLAIN SELECT name FROM (SELECT id, name, value FROM products) p WHERE value > 15 ORDER BY name LIMIT 2;
+EXPLAIN SELECT name FROM (SELECT id, UPPER(name) AS name, value FROM products) p WHERE value > 15 ORDER BY name LIMIT 2;
 ```
 
 Output:
@@ -374,9 +436,26 @@ Limit 2
   TopN name ASC
     Project name
       Derived p (value > 15)
-        SELECT
-          Columns: id, name, value
-          -> Seq Scan on products
+        Project id, name, value
+          SeqScan products
+```
+
+A derived table directly in a SELECT's FROM whose query reads one table, selects only its columns, each under one name, and has at most a WHERE is read as that table: its WHERE and the statement's are both asked of the table's rows, so the statement takes the paths, indexes and aggregates it takes over the table. Both WHEREs may hold only comparisons, `IS` tests, `IN` lists and `BETWEEN`s of columns, literals and parameters, joined by `AND`, `OR` and `NOT`, which give no error on any row; the derived table's WHERE reads only its table's columns, never its own SELECT aliases. The statement's WHERE holds no parameter, and compares a column only with a literal of the column's type (an integer for a FLOAT column too), NULL or a column of the same type, since a derived table's columns have no type and a literal such as `'2026-01-01'` compares with a TIMESTAMP column otherwise. The statement must hold no subquery, window function or CTE, and no item of the statement may carry the name of another of the table's columns, as `SELECT v AS id, id AS v` does. Its answer, its column names and its errors are the ones the derived table gives:
+
+```sql
+EXPLAIN SELECT name FROM (SELECT id, name, value FROM products) p WHERE value > 15 ORDER BY name LIMIT 2;
+```
+
+Output:
+```
+plan
+----
+Limit 2
+  Project name
+    TopK products name ASC (value > 15)
+    else TopN name ASC
+      IndexScan products (value > 15)
+        Index idx_value (value range)
 ```
 
 A CTE read once, with no column list, runs as a derived table and shows as one. Any other CTE runs before the statement and shows as `Cte`, with its query's plan under it.
@@ -748,6 +827,7 @@ Subqueries:
 | the count the index on k holds, else a scan | A `COUNT(*)` of one equality is counted from the index where it answers for the call |
 | the row its key names | The equality on the primary key reads that one row |
 | its pushed conditions, a scan | The rows the conditions the scan takes pass, or every row |
+| its pushed conditions, the first rows by ts where the table reads them in that order | A subquery whose WHERE the scan takes whole, ordered by the one column `ts` with a `LIMIT`, such as `(SELECT v FROM e WHERE e.k = q.k ORDER BY e.ts DESC LIMIT 1)`: each call reads only the rows its `LIMIT` and `OFFSET` keep, by the table's top-k read the same statement with the value written in takes (`TopK`); where no index walks the rows in that order (none on the WHERE's equality columns followed by `ts`, a FLOAT column), where unsealed rows are left that the walk cannot read (a primary key range, a NULL key), and where the transaction wrote to the table, the rows the conditions pass |
 
 ### Comparing Estimated vs Actual
 
@@ -773,7 +853,7 @@ For a planned single-table SELECT:
 | PkGet | Reads the one row the primary key names |
 | UniqueGet | Reads the one row a unique index of one column names for its equality |
 | IndexScan | Reads the rows the indexes under it name, each judged by the condition after the table name |
-| Index | One index and what it reads: an equality (`=`), an `IN` list, a `LIKE prefix` or a `range` |
+| Index | One index and what it reads: an equality (`=`), an `IN` list, a `LIKE prefix`, a `range` or a `<>` as the two ranges around its value, which a run reads only when the value holds most of the rows. A Hash or Bitmap index supports none of a `LIKE prefix`, a `range` and a `<>` read. For a LIKE whose pattern is a parameter, `LIKE prefix, if the bound pattern has one`: a run whose pattern has no prefix does not take that read, and finds its rows by the plan's other reads or a scan |
 | CompositeIndex | A multi-column index: equalities on its leading columns, a range on the next one |
 | PkKey, PkKeys | Rows a primary key equality or IN list names, inside an IndexScan |
 | Intersect, Union | The rows every index under it names, read from the index holding the fewest rows, or the rows any of them names |

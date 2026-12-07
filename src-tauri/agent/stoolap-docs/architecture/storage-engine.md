@@ -27,7 +27,7 @@ Tables in Stoolap are composed of:
 
 - **Metadata** - Schema information, column definitions, and indexes
 - **Hot Buffer** - In-memory row storage for recent writes (row-major, MVCC-managed)
-- **Cold Segments (Frozen Volumes)** - Column-major storage for sealed historical data. Stores timestamps at nanosecond precision. Includes zone maps, bloom filters, dictionary encoding, CRC-32C integrity checks, and columnar aggregate pushdown (aggregates computed directly on raw typed arrays without Row/Value construction)
+- **Cold Segments (Frozen Volumes)** - Column-major storage for sealed historical data. Stores a timestamp in 8 bytes, nanoseconds from 1680 to 2254 and microseconds in the years outside. Includes zone maps, bloom filters, dictionary encoding, CRC-32C integrity checks, and columnar aggregate pushdown (aggregates computed directly on raw typed arrays without Row/Value construction)
 - **Tombstones** - Manifest-tracked markers for deleted cold rows, with per-transaction deferred application for isolation
 - **Version Store** - Tracks row versions for MVCC
 - **Indexes** - B-tree, Hash, Bitmap, HNSW, and multi-column indexes (hot data only, cold uses zone maps and bloom filters)
@@ -242,7 +242,7 @@ Most databases pick one format. PostgreSQL is row-oriented everywhere. DuckDB is
 
 **No levels or compaction tiers.** LSM databases (RocksDB, LevelDB) use multi-level compaction (L0, L1, L2 and so on) with size ratios between levels. Stoolap uses bounded volume compaction: sub-target, oversized, and tombstoned volumes are merged into target-sized outputs (`target_volume_rows`, default 1M rows). Clean at-target volumes are frozen and never rewritten. This minimizes disk I/O while keeping volumes balanced.
 
-**Versioned tombstones for snapshot isolation.** Cold tombstones carry a commit_seq that is checked against the reading transaction's begin_seq. Most systems either use merge-on-read where deletes are separate files (Iceberg) or copy-on-write where deletes rewrite data files (Delta Lake). Stoolap inlines tombstone visibility into the scan path, avoiding both file rewrites and separate delete file management.
+**Versioned tombstones for snapshot isolation.** Cold tombstones carry a commit_seq, and a snapshot sees a tombstone only when its commit was complete as the snapshot began. Most systems either use merge-on-read where deletes are separate files (Iceberg) or copy-on-write where deletes rewrite data files (Delta Lake). Stoolap inlines tombstone visibility into the scan path, avoiding both file rewrites and separate delete file management.
 
 **Seal-overlap window with atomic counter.** During seal, rows briefly exist in both hot and cold. A `seal_overlap` atomic counter tracks how many rows are in transition, avoiding systematic double-counting in `row_count()` and `fast_row_count()` without expensive dedup. The implementation still allows small transient drift during the brief seal window. Most systems use heavier coordination mechanisms like barriers or epoch-based reclamation.
 

@@ -22,11 +22,25 @@ CREATE TABLE events (
 );
 ```
 
-A TIMESTAMP is computed with between `0000-01-01 00:00:00` and `9999-12-31 23:59:59.999999999`: a comparison, a `CAST` or a literal such as `'9999-12-31'` reads it in full. Moving a timestamp by an INTERVAL or a number of days (`+`, `-`, `DATE_ADD`, `DATE_SUB`) to a point outside that range is an error.
+A TIMESTAMP is computed with between `0000-01-01 00:00:00` and `9999-12-31 23:59:59.999999999`: a comparison, a `CAST` or a literal such as `'9999-12-31'` reads it in full. Moving a timestamp by an INTERVAL or a number of days (`+`, `-`, `DATE_ADD`, `DATE_SUB`) to a point outside that range is an error. The range is in UTC: a text with a zone is read as a TIMESTAMP only when its UTC time lies in it, so `'9999-12-31T23:00:00-01:00'`, which is `10000-01-01 00:00:00` UTC, reads as no timestamp, as `'10000-01-01'` does.
 
-A table stores a TIMESTAMP as nanoseconds since 1970-01-01, which holds `1677-09-21 00:12:43.145224192` to `2262-04-11 23:47:16.854775807` UTC. Writing one outside that range with `INSERT`, `UPDATE` or an upsert, or giving one to the existing rows with `ALTER TABLE ... ADD COLUMN ... DEFAULT` or `MODIFY COLUMN`, is an error and changes nothing, as is reading a table `AS OF TIMESTAMP` a time outside it, `TIME_TRUNC` of one, and handing one to a driver through the C API. For "no end", store NULL rather than a far date such as `9999-12-31`.
+A table stores a TIMESTAMP from `0000-01-01 00:00:00` to `9999-12-31 23:59:59.999999` UTC. From `1680-01-01` up to `2254-01-01` it keeps nanoseconds. Before and after it keeps microseconds, and a value there with digits below a microsecond, such as `'1453-05-29 10:00:00.1234567'`, is an error rather than a rounded value. Writing a value a table does not store with `INSERT`, `UPDATE` or an upsert, or giving one to the existing rows with `ALTER TABLE ... ADD COLUMN ... DEFAULT` or `MODIFY COLUMN`, is an error and changes nothing. Comparing with one is not an error: `WHERE ts < '1453-05-29 10:00:00.1234567'` is answered by the times themselves.
 
-Before version 0.5.0 such a value was accepted and, once its table was written to disk, read back as another time; `'9999-12-31 23:59:59'`, for example, came back as `1816-03-30 05:56:07.066277376`. A value written that way is still in its table. A row of a table that is not yet on disk and holds one makes the table refuse to be written to disk, with the row named in the error, until that row is updated.
+`TIME_TRUNC`, `DATE_TRUNC` and `EXTRACT` take every time in that range. `TIME_TRUNC` counts its buckets from `1970-01-01`, before it too. A bucket of `TIME_TRUNC` or `DATE_TRUNC` that would start before year 0000, such as the week of `0000-01-01`, is an error, and so is a time outside those years passed as a parameter. `AS OF TIMESTAMP` takes any time in those years: one after the latest commit reads the latest state, and one before the oldest point the database keeps is an error, as for any time before it. The C API hands out a TIMESTAMP as nanoseconds since 1970-01-01, which hold `1677-09-21 00:12:43.145224192` to `2262-04-11 23:47:16.854775807` UTC; a time outside that range is handed out as a TEXT cell holding its RFC 3339 text, such as `9999-12-31T00:00:00+00:00`.
+
+Up to version 0.5.1 a table stored the times those nanoseconds hold, each to the nanosecond. A later version opens such a database and changes no value in it. One case stops the open: a row whose time lies before `1680-01-01` or from `2254-01-01` on and has digits below a microsecond, such as `2262-04-11 23:47:16.854775807`. No table stores that time now, and it is not rounded for you. The open fails before any table data is converted or written, and the error names the table, the column and a row. Open the database with the version that wrote it, give that row a time the later version stores, such as its own rounded to the microsecond, then open it with the later version. Change only the rows the errors name: a statement over the whole column can change other rows, and version 0.3.5 gives `TIME_TRUNC` of a time after `2262-04-11` as `1970-01-01`.
+
+Times there that are whole microseconds already, and every time from `1680-01-01` up to `2254-01-01`, read as they were written. `PRAGMA RESTORE` refuses a backup that holds such a row in the same way, before the current data is touched; a row from before its column was added counts with the column's DEFAULT. Such a row holds no value of its own, and the error says so: give it one, the value the version that wrote it reads there. That can be NULL, where that version could not read the DEFAULT's text, or a time, rounded to the microsecond. Mend such a backup at its source: open the database it was taken from with the version that wrote it, make the change the error names, and take a new backup. A column whose DEFAULT is such a time stops the open only when an earlier row reads it; otherwise an `INSERT` that takes it is an error until the DEFAULT is changed or dropped.
+
+Version 0.4.2 changed a column's type with `MODIFY COLUMN` and left the rows it already held as they were. A column it made a TIMESTAMP this way can still hold a row as text, and a text that reads as such a time stops the open and a restore in the same way. That version refuses an `UPDATE` of such a row, so with it delete the row or change the column back, as the error says:
+
+```sql
+ALTER TABLE events MODIFY COLUMN ts TEXT;
+```
+
+An earlier version does not read a table in which a later one stored a time outside `1680-01-01` to `2254-01-01`: it refuses the table or the database, and never reads the time as another.
+
+Before version 0.5.0 a time outside the nanosecond range was accepted and, once its table was written to disk, read back as another time; `'9999-12-31 23:59:59'`, for example, came back as `1816-03-30 05:56:07.066277376`. A value written that way is still in its table.
 
 ## Supported Date and Time Formats
 
@@ -48,6 +62,8 @@ Based on the implementation, Stoolap recognizes various date and time formats:
 
 Either form may end with a time zone after the time: `Z`, `+HH`, `+HHMM` or `+HH:MM` (or with `-`), optionally after a space. The value is that instant in UTC, so `'2023-05-15 16:30:45+02:00'`, `'2023-05-15T09:30:45-05'` and `'2023-05-15 14:30:45Z'` are all `2023-05-15 14:30:45` UTC. A zone outside `-23:59` to `+23:59`, or one written as a name such as `UTC`, does not read: the text is no timestamp.
 
+A TIMESTAMP holds no leap second. A time with second 60 reads as the next minute plus its fraction, so `'2016-12-31 23:59:60.5'` is `2017-01-01 00:00:00.5` in a comparison, a `CAST`, a literal and a stored row alike, and `'9999-12-31 23:59:60'`, which would be `10000-01-01 00:00:00`, reads as no timestamp. A leap second given through the API as a value becomes the same time when it is written to a TIMESTAMP column, or made the default of one, before a `CHECK`, a unique key or `RETURNING` sees the row.
+
 A typed literal, `TIMESTAMP '...'` or `DATE '...'`, whose text does not read as a timestamp is an error, as writing that text into a TIMESTAMP column is.
 
 ### Date Only
@@ -63,7 +79,7 @@ A typed literal, `TIMESTAMP '...'` or `DATE '...'`, whose text does not read as 
 15/05/2023                    -- European format (day/month/year)
 ```
 
-A date in either of the last two forms that both can read, such as `03/04/2024`, is read as the US form, month before day: March 4. A year is always written with four digits (`0024-03-04` for the year 24), so `24-03-04` or `3/4/24` reads as no TIMESTAMP and `CAST` gives NULL.
+A date in either of the last two forms that both can read, such as `03/04/2024`, is read as the US form, month before day: March 4. A year is always written with four digits (`0024-03-04` for the year 24), so `24-03-04` or `3/4/24` reads as no TIMESTAMP and `CAST` refuses it with `cannot cast TEXT '24-03-04' to TIMESTAMP`.
 
 ### Time Only
 ```
@@ -144,7 +160,9 @@ SELECT TIME_TRUNC('15m', event_time) FROM events;
 SELECT TIME_TRUNC('1h', event_time) FROM events;
 ```
 
-The interval parameter accepts duration strings like `15m`, `30m`, `1h`, `4h`, `1d`.
+The interval parameter accepts duration strings like `15m`, `30m`, `1h`, `4h`, with the units `ns`, `us`, `ms`, `s`, `m` and `h`.
+
+The result is the start of the interval that holds the timestamp, intervals counted from 1970-01-01 UTC. A timestamp before 1970 rounds down as well: `TIME_TRUNC('1h', '1969-12-31 22:30:00')` is `1969-12-31 22:00:00`.
 
 ### DATE_ADD / DATE_SUB
 
@@ -208,7 +226,7 @@ SELECT NOW() - INTERVAL '30 minutes';
 - `month` or `months` - Calendar months; the day is clamped to the last day of the target month
 - `year` or `years` - Calendar years (12 months)
 
-Units are read in any case, in an INTERVAL literal, in interval text added to a timestamp, in `DATE_ADD` and in `generate_series`. An INTERVAL literal with any other unit is an error. Interval text from a column or a parameter that is not an interval reads as NULL; its number outside the range is an error.
+Units are read in any case, in an INTERVAL literal, in interval text added to a timestamp, in `DATE_ADD` and in `generate_series`. An INTERVAL literal with any other unit is an error. Text added to or subtracted from a timestamp that is not an interval, from a literal, a column or a parameter, is an error naming it, such as `a timestamp moves by an interval, got 'banana'`; so is its number outside the range.
 
 ### INTERVAL Examples
 

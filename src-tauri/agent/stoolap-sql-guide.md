@@ -23,23 +23,24 @@ Stoolap is an embedded SQL database (in-process; in-memory or one database direc
 
 **Operators**: `= <> != < <= > >=`, `AND OR NOT XOR`, `+ - * / %`, `||`, `LIKE` (case-sensitive), `ILIKE`, `ESCAPE`, `GLOB`, `REGEXP`, `BETWEEN`, `IN`, `IS [NOT] NULL|TRUE|FALSE`, `IS [NOT] DISTINCT FROM`, `& | ^ ~ << >>`, `CASE`, `IIF(c,a,b)`.
 - `^` is XOR; power is `POWER(a,b)`. `7/2` = 3; use `7 * 1.0 / 2`. `x/0` = NULL. INTEGER and FLOAT overflow error.
-- `'42' + 1` and `TRUE + 1` are NULL: CAST first. `n = '42'` works (text read as number).
+- `'42' + 1`, `TRUE + 1` and arithmetic on a TEXT column are errors: CAST first. `n = '42'` works (text read as number).
 - BOOLEAN column: `b = 1` matches NOTHING; write `WHERE b` / `b = TRUE`. Inserting `1`/`0`/`'yes'` is fine.
 - A condition (WHERE, HAVING, ON, AND/OR/NOT, CASE WHEN, CHECK, FILTER, IIF) must be BOOLEAN, INTEGER (non-zero is true) or NULL. A FLOAT or TEXT there is an error: write `f <> 0`.
 - Case-insensitive: `ILIKE`, `LOWER(a) = LOWER(b)`, or `COLLATE(a,'NOCASE') = COLLATE(b,'NOCASE')` (also BINARY, NOACCENT).
 
-**CAST**: `CAST(x AS type)` only, no `(n)`. Bad text → NULL (`'3.7'`/`''` → INTEGER NULL); FLOAT→INTEGER truncates; text→BOOLEAN takes true/t/yes/y/1/false/f/no/n/0. TIMESTAMP→TEXT is `'2024-03-15T14:30:00+00:00'`. TIMESTAMP→INTEGER is NULL: use `EXTRACT(EPOCH FROM ts)`.
+**CAST**: `CAST(x AS type)` only, no `(n)`. A value the type cannot read is an error (`CAST('abc' AS INTEGER)`, `CAST('3.7' AS INTEGER)`); `CAST(NULL AS t)` is NULL; FLOAT→INTEGER truncates; text→BOOLEAN takes true/t/yes/y/1/false/f/no/n/0. TIMESTAMP→TEXT is `'2024-03-15T14:30:00+00:00'`. TIMESTAMP→INTEGER is an error: use `EXTRACT(EPOCH FROM ts)`.
 
 **NULLs**: `= NULL` is NULL; `'a' || NULL` is NULL, `CONCAT`/`CONCAT_WS` skip NULL; `NOT IN (.., NULL)` is NULL; `COALESCE IFNULL NULLIF`. ASC puts NULLs last, DESC first; `NULLS FIRST|LAST` ok.
 
-**Names**: case-insensitive even when quoted. Quote with `"x"` or `` `x` ``. A double-quoted name that is no column silently becomes a string. Must quote: key values order group table check primary unique references select from desc limit index default end set case role view begin commit. Fine unquoted: name value type status date time timestamp text user count data year level rank. No `schema.table`.
+**Names**: case-insensitive even when quoted. Quote with `"x"` or `` `x` ``. A double-quoted word is always a name: one no column carries is an error (`column 'x' not found`), so write text in single quotes. A FROM may not name one table or alias twice (`FROM t, t`): alias each copy. Must quote: key values order group table check primary unique references select from desc limit index default end set case role view begin commit. Fine unquoted: name value type status date time timestamp text user count data year level rank. No `schema.table`.
 
-**Parameters**: `$1`, `?`, or `:name`; one style per statement.
+**Parameters**: `$1`, `?`, or `:name`; one style per statement (`$1` with `?` is a parse error). A statement takes exactly as many values as it has slots: too few or too many is an error.
 
-**JSON** (validated on write): `j -> 'k'` → JSON, `j ->> 'k'` → TEXT, `j -> 'arr' -> 0`, chain `j -> 'a' ->> 'b'` (keys, not `$.` paths). `JSON_EXTRACT(j,'$.a[0]')` (strings unquoted), `JSON_TYPE(j[,path])`, `JSON_VALID`, `JSON_KEYS`, `JSON_ARRAY_LENGTH(j[,path])`, `JSON_OBJECT(k,v,..)`, `JSON_ARRAY(..)`. `jcol = '{..}'` matches nothing: filter on `->>`.
+**JSON** (validated on write): `j -> 'k'` → JSON, `j ->> 'k'` → TEXT, `j -> 'arr' -> 0`, chain `j -> 'a' ->> 'b'` (keys, not `$.` paths). `JSON_EXTRACT(j,'$.a[0]')` (strings unquoted), `JSON_TYPE(j[,path])`, `JSON_VALID`, `JSON_KEYS`, `JSON_ARRAY_LENGTH(j[,path])`, `JSON_OBJECT(k,v,..)`, `JSON_ARRAY(..)`, `JSON_SET`/`JSON_INSERT`/`JSON_REPLACE(j, path, v, ..)`, `JSON_REMOVE(j, path, ..)`, and `JSON_EACH(j[, path])` in FROM. `jcol = '{..}'` matches nothing: filter on `->>`.
 
 **Dates/times**
 - Text: `'2024-03-15'`, `'2024-03-15 14:30:45[.fff]'`, `T` form, `Z`/`+02:00`. Seconds required: `'2024-03-15 14:30'` is rejected/NULL.
+- Years 0000 to 9999. A table stores digits below a microsecond only from 1680-01-01 to 2254-01-01; writing a nanosecond time outside that range is an error. A leap second (`:60`) reads as the next minute.
 - `NOW()`, `CURRENT_TIMESTAMP`, `CURRENT_DATE`; `EXTRACT(YEAR|MONTH|DAY|HOUR|MINUTE|SECOND|DOW|DOY|WEEK|QUARTER|EPOCH FROM ts)`, `YEAR(ts)`..`SECOND(ts)`.
 - `DATE_TRUNC('year|quarter|month|week|day|hour|minute|second', ts)`, `TIME_TRUNC('15m'|'1h'|'24h', ts)`.
 - `DATE_ADD(ts, n[, 'unit'])`/`DATE_SUB` (default day), `DATEDIFF(a, b)` = days a−b, `TO_CHAR(ts, 'YYYY-MM-DD HH24:MI:SS')`.
@@ -57,6 +58,8 @@ SELECT id, attrs ->> 'brand' AS brand, JSON_EXTRACT(attrs, '$.tags[1]') AS tag F
 SELECT id, DATE_TRUNC('month', at) AS m, TO_CHAR(at, 'YYYY-MM-DD') AS d, EXTRACT(EPOCH FROM at) AS epoch, at + INTERVAL '7 days' AS wk FROM ev WHERE at >= '2024-03-01' AND at < NOW() - INTERVAL 1 DAY;
 SELECT id, VEC_DISTANCE_COSINE(emb, '[1, 0.1, 0]') AS dist FROM ev ORDER BY dist LIMIT 1;
 SELECT CAST('42' AS INTEGER) + 1 AS n, 7 * 1.0 / 2 AS f, POWER(2, 3) AS p, TIMESTAMP '2025-01-31 00:00:00' + 3 * INTERVAL '1 month' AS ts;
+SELECT REGEXP_REPLACE("key", '[aeiou]', '*') AS masked, JSON_SET(attrs, '$.brand', 'Z') AS rebranded, JSON_REMOVE(attrs, '$.tags') AS untagged FROM ev;
+SELECT e."key", e.value, e.type FROM JSON_EACH('{"tags": ["x", "y"], "n": 1}') AS e;
 ```
 
 **Not supported / differs** (→ write instead)
@@ -64,13 +67,13 @@ SELECT CAST('42' AS INTEGER) + 1 AS n, 7 * 1.0 / 2 AS f, POWER(2, 3) AS p, TIMES
 - `VARCHAR(n)`, `CHAR(n)`, `INTEGER(11)`, `TIMESTAMP(6)`, `DOUBLE PRECISION`, `UNSIGNED` → bare type name.
 - `UUID`, `BLOB`, `BYTEA`, `JSONB`, `ENUM`, `TIMESTAMPTZ`, `INTERVAL` column, `INT8`, `INTEGER[]`/`ARRAY[..]` → TEXT/JSON/TIMESTAMP/VECTOR. No `UUID()`.
 - `x::type`, `TRY_CAST`, `CONVERT` → `CAST(x AS type)`.
-- `E'..'`, `N'..'`, `X'..'`, `$$..$$`, `[ident]` → `'..'`, `"ident"`. `0x1F`, `1_000` mis-parse silently → `31`, `1000`. `.5` → `0.5`.
+- `E'..'`, `N'..'`, `X'..'`, `$$..$$`, `[ident]` → `'..'`, `"ident"`. `0x1F`, `1_000` are parse errors → `31`, `1000`. `.5` → `0.5`.
 - `==`, `**`, `~`, `SIMILAR TO`, `IF()`, `NVL`, `ISNULL()`, `IS UNKNOWN` → `=`, `POWER`, `REGEXP`, `CASE`/`IIF`, `COALESCE`, `IS NULL`.
 - `col COLLATE NOCASE` → `COLLATE(col,'NOCASE')`. `COLLATE(x,'NUMERIC')` does not sort naturally → `ORDER BY CAST(x AS INTEGER)`.
 - `AT TIME ZONE`, `DATE_PART`, `STRFTIME`, `DATE_FORMAT`, `TO_DATE`, `TO_TIMESTAMP`, `FROM_UNIXTIME`, `UNIX_TIMESTAMP`, `AGE`, `LAST_DAY`, `DATE()`, `SYSDATE`, `GETDATE`, `LOCALTIMESTAMP` → EXTRACT/TO_CHAR/DATE_TRUNC/CAST.
 - `DATEDIFF('day', a, b)` → `DATEDIFF(b, a)`; `DATE_ADD(ts, INTERVAL ..)` → `ts + INTERVAL '1 day'`.
 - `INTERVAL '1 day 2 hours'`, `INTERVAL '1' DAY`, `'01:30:00'`, unit `h`/`hr` → `INTERVAL '26 hours'`. `TIME_TRUNC('1d')` → `'24h'`.
-- JSON `#>`, `#>>`, `@>`, `?`; `JSON_SET/INSERT/REPLACE/REMOVE`, `JSON_CONTAINS`, `JSON_UNQUOTE`, `JSON_LENGTH`, `JSON_AGG`/`JSON_ARRAYAGG`, `JSON_EACH`, `JSON_TABLE` → `->`, `->>`, `JSON_EXTRACT`, `JSON_OBJECT`, `JSON_ARRAY`.
+- JSON `#>`, `#>>`, `@>`, `?`; `JSON_CONTAINS`, `JSON_UNQUOTE`, `JSON_LENGTH`, `JSON_AGG`/`JSON_ARRAYAGG`, `JSON_TABLE` → `->`, `->>`, `JSON_EXTRACT`, `JSON_OBJECT`, `JSON_ARRAY`, `JSON_EACH`.
 - Vector `<->`, `<#>`, `L2_DISTANCE`, `COSINE_DISTANCE` → `VEC_DISTANCE_*`/`<=>`.
 - `INSERT INTO t DEFAULT VALUES` → give at least one column.
 
@@ -78,7 +81,7 @@ SELECT CAST('42' AS INTEGER) + 1 AS n, 7 * 1.0 / 2 AS f, POWER(2, 3) AS p, TIMES
 
 **Tables**
 - A one-column PK must be INTEGER. For a TEXT key, add `id INTEGER PRIMARY KEY AUTO_INCREMENT` plus `code TEXT NOT NULL UNIQUE`. A composite `PRIMARY KEY(a,b)` takes any types.
-- `AUTO_INCREMENT` works only on an INTEGER PK. On any other column it silently stores NULL.
+- `AUTO_INCREMENT` works only on an INTEGER PK. CREATE TABLE refuses it on any other column.
 - A rolled-back INSERT still uses up its AUTO_INCREMENT id: after `BEGIN; INSERT … RETURNING id; ROLLBACK` the next insert gets the following id, as with sequences elsewhere. Gaps in ids are normal; never rely on them being consecutive.
 - CHECK works on columns and on the table. A column takes one CHECK and one DEFAULT: join conditions with AND, or write table CHECKs. FK: `c INTEGER REFERENCES p(id) ON DELETE|ON UPDATE CASCADE|SET NULL|RESTRICT|NO ACTION`, or `FOREIGN KEY (c) REFERENCES p(id)`. The target must be the PK or UNIQUE. One column only.
 - Auto-created indexes: `unique_<t>_<col>`, `unique_<t>_0` (multi-column), `fk_<t>_<col>`.
@@ -152,7 +155,7 @@ SELECT c.bal, h.bal AS old_bal FROM acct c JOIN acct AS OF TIMESTAMP NOW() AS h 
 - `SHOW INDEXES FROM t` returns name, column, index_type, is_unique and options. The PK is not listed.
 - `DESCRIBE t` (or `DESC t`) returns Field, Type, Null, Key (PRI/UNI/MUL), Default and Extra (`auto_increment`, the column's CHECK). Table CHECKs show only in SHOW CREATE TABLE.
 - `ANALYZE [t]` fills `_sys_table_stats` and `_sys_column_stats`.
-- `PRAGMA x [= v]` reads or sets query_timeout (ms), checkpoint_interval, checkpoint, snapshot, vacuum, memory_stats or verify. An unknown PRAGMA is a silent no-op.
+- `PRAGMA x [= v]` reads or sets query_timeout (ms), checkpoint_interval, checkpoint, snapshot, vacuum, memory_stats or verify. An unknown PRAGMA or SET name is an error that lists the known ones.
 - EXPLAIN returns one `plan` column with an indented tree; `else` lines are fallbacks.
 - EXPLAIN ANALYZE runs the statement (writes too), adds `(actual time=…, rows=N)` to the top line and a final `Paths:` line.
 
@@ -166,7 +169,7 @@ PRAGMA query_timeout = 5000;
 EXPLAIN SELECT id FROM m WHERE v > 2;
 ```
 
-**0.5.0 and 0.5.1 changes**
+**Changes in 0.5.0 to 0.5.2**
 - A TEXT index without USING is now BTREE (it was HASH).
 - DROP TABLE is refused while an FK references the table; use `DROP TABLE t CASCADE`.
 - Table CHECK is now enforced.
@@ -176,6 +179,9 @@ EXPLAIN SELECT id FROM m WHERE v > 2;
 - Writing a column twice in one statement, or text after a statement, is now an error.
 - 0.5.1: a condition must be BOOLEAN or INTEGER; FLOAT arithmetic, SUM and AVG fail on overflow; TRUNCATE is refused inside BEGIN; a second PRIMARY KEY, CHECK or DEFAULT is refused; a recursive CTE fails after 10,000 iterations.
 - New in 0.5.1: DEFAULT and CHECK in ADD/MODIFY COLUMN, `ALTER COLUMN c DROP DEFAULT|DROP CHECK`, CHECK in DESCRIBE, GROUPING() in expressions, HAVING and ORDER BY, several named windows in one WINDOW clause.
+- 0.5.2: these were NULL or silently ignored and are now errors: arithmetic or SUM/AVG/MEDIAN/STDDEV/VARIANCE on a non-number, a CAST that cannot convert, a double-quoted word no column carries, an unknown PRAGMA or SET, a wrong parameter count, `0x1F`/`1_000`, AUTO_INCREMENT off the INTEGER PK, a FROM naming a table twice, a NaN or Infinity in a VECTOR. `KEY` is reserved. Equal ORDER BY keys of one table come lowest row id first, so LIMIT/OFFSET pages are stable.
+- 0.5.2: a write that meets another transaction's write fails at once with a write conflict naming the table; run the transaction again.
+- New in 0.5.2: TIMESTAMP years 0000 to 9999, REGEXP_REPLACE, JSON_SET, JSON_INSERT, JSON_REPLACE, JSON_REMOVE, JSON_EACH.
 
 **Not supported / differs**
 - `SERIAL` and `IDENTITY`: use INTEGER PRIMARY KEY AUTO_INCREMENT.
@@ -205,17 +211,17 @@ EXPLAIN SELECT id FROM m WHERE v > 2;
 
 Names are case-insensitive. NULL in gives NULL out. Positions are 1-based.
 
-**String**: `UPPER(s)` `LOWER(s)` `LENGTH(s)`=`CHAR_LENGTH` · `CONCAT(a, ...)` (skips NULL; `a || b` is NULL if either is NULL) · `CONCAT_WS(sep, a, ...)` · `SUBSTRING(s, start[, len])`=`SUBSTR` (negative start counts from the end; no FROM/FOR) · `LEFT(s, n)` `RIGHT(s, n)` · `TRIM(s[, chars])` `LTRIM` `RTRIM` (no `BOTH x FROM`) · `REPLACE(s, from, to)` `REVERSE` `REPEAT(s, n)` · `LPAD(s, len[, pad])` `RPAD` · `SPLIT_PART(s, delim, n)` (n>=1) · `POSITION(sub IN s)`, `STRPOS(s, sub)`, `INSTR(s, sub)`, `LOCATE(sub, s[, from])` (0 = not found) · `STARTS_WITH(s, p)` `ENDS_WITH` `CONTAINS(s, sub)` give BOOLEAN · `CHAR(code)` · `COLLATE(s, 'NOCASE'|'NOACCENT'|'BINARY'|'NUMERIC')` returns the normalized string. Operators: LIKE, ILIKE, GLOB, `s REGEXP 'pat'` (=RLIKE).
+**String**: `UPPER(s)` `LOWER(s)` `LENGTH(s)`=`CHAR_LENGTH` · `CONCAT(a, ...)` (skips NULL; `a || b` is NULL if either is NULL) · `CONCAT_WS(sep, a, ...)` · `SUBSTRING(s, start[, len])`=`SUBSTR` (negative start counts from the end; no FROM/FOR) · `LEFT(s, n)` `RIGHT(s, n)` · `TRIM(s[, chars])` `LTRIM` `RTRIM` (no `BOTH x FROM`) · `REPLACE(s, from, to)` `REVERSE` `REPEAT(s, n)` · `LPAD(s, len[, pad])` `RPAD` · `SPLIT_PART(s, delim, n)` (n>=1) · `POSITION(sub IN s)`, `STRPOS(s, sub)`, `INSTR(s, sub)`, `LOCATE(sub, s[, from])` (0 = not found) · `STARTS_WITH(s, p)` `ENDS_WITH` `CONTAINS(s, sub)` give BOOLEAN · `CHAR(code)` · `COLLATE(s, 'NOCASE'|'NOACCENT'|'BINARY'|'NUMERIC')` returns the normalized string · `REGEXP_REPLACE(s, pat, rep[, flags])` replaces every match by default; flags: `i` ignores case, `g` every match, `''` the first only; `$1`/`${name}` insert a group. Operators: LIKE, ILIKE, GLOB, `s REGEXP 'pat'` (=RLIKE).
 
-**Math**: `ABS` `SIGN` · `ROUND(x[, d])` (half away from zero, d may be negative, returns FLOAT) · `FLOOR` `CEIL`=`CEILING` · `TRUNC(x[, d])`=`TRUNCATE` · `MOD(a, b)` = `a % b` · `POWER(b, e)`=`POW` · `SQRT` · `LOG(x)` is base 10, `LOG(base, x)` · `LOG10` `LOG2` `LN` `EXP` · `PI()` `RANDOM()` (0..1) · `SIN` `COS` `TAN`. `7 / 2` = 3, `7.0 / 2` = 3.5, `x / 0` = NULL. `1 + '2'` is NULL, so CAST text first.
+**Math**: `ABS` `SIGN` · `ROUND(x[, d])` (half away from zero, d may be negative, returns FLOAT) · `FLOOR` `CEIL`=`CEILING` · `TRUNC(x[, d])`=`TRUNCATE` · `MOD(a, b)` = `a % b` · `POWER(b, e)`=`POW` · `SQRT` · `LOG(x)` is base 10, `LOG(base, x)` · `LOG10` `LOG2` `LN` `EXP` · `PI()` `RANDOM()` (0..1) · `SIN` `COS` `TAN`. `7 / 2` = 3, `7.0 / 2` = 3.5, `x / 0` = NULL. `1 + '2'` is an error, so CAST text first.
 
 **Date/time** (TIMESTAMP, UTC; date strings are accepted as arguments): `NOW()`=`CURRENT_TIMESTAMP` · `CURRENT_DATE` (midnight TIMESTAMP) · `CURRENT_TIME` (TEXT) · `DATE_TRUNC('year'|'quarter'|'month'|'week'|'day'|'hour'|'minute'|'second', ts)` (weeks start Monday) · `TIME_TRUNC('15m'|'1h'|'30s', ts)` · `EXTRACT(F FROM ts)` gives INTEGER; F is a bare keyword: YEAR MONTH DAY HOUR MINUTE SECOND MILLISECOND MICROSECOND DOW (0=Sun) ISODOW DOY WEEK ISOWEEK QUARTER EPOCH · `YEAR(ts)` `MONTH` `DAY` `HOUR` `MINUTE` `SECOND` · `DATE_ADD(ts, n[, 'unit'])`, `DATE_SUB(...)`: n is an INTEGER, unit defaults to 'day': year month week day hour minute second millisecond microsecond (or plural); no 'quarter'; month ends are clamped · `DATEDIFF(end, start)`=`DATE_DIFF`: whole 24h days, 2 args only · `TO_CHAR(ts, fmt)`, patterns in UPPERCASE only: YYYY YY MM MON Mon MONTH Month DD DY Dy DAY Day HH24 HH12 MI SS MS AM; `TO_CHAR(num, '9,999.99')`. Arithmetic: `ts + INTERVAL '2 hours'`, `ts - INTERVAL '7 days'`, one unit per interval. The left side must be a TIMESTAMP (`'2024-01-01' + INTERVAL ...` is NULL). `ts1 - ts2` gives TEXT ('1 days 01:00:00'); for numbers use `EXTRACT(EPOCH FROM a) - EXTRACT(EPOCH FROM b)`.
 
 **Conditional**: `COALESCE(a, ...)` `NULLIF(a, b)` `IFNULL(a, b)` `IIF(cond, a, b)` `GREATEST(...)` `LEAST(...)` (skip NULLs) · CASE.
 
-**Type/cast**: `CAST(x AS INTEGER|BIGINT|FLOAT|DOUBLE|NUMERIC|TEXT|VARCHAR|BOOLEAN|TIMESTAMP|DATE|JSON|VECTOR)`: no `(n)` parameters (`VARCHAR(10)`, `DECIMAL(10,2)`, `VECTOR(3)` are parse errors), no `::`. A failed cast gives NULL. FLOAT to INTEGER truncates. `CAST(int AS TIMESTAMP)` reads nanoseconds. `TYPEOF(x)` gives 'INTEGER' 'FLOAT' 'TEXT' 'BOOLEAN' 'TIMESTAMP' 'JSON' 'VECTOR' or 'NULL'.
+**Type/cast**: `CAST(x AS INTEGER|BIGINT|FLOAT|DOUBLE|NUMERIC|TEXT|VARCHAR|BOOLEAN|TIMESTAMP|DATE|JSON|VECTOR)`: no `(n)` parameters (`VARCHAR(10)`, `DECIMAL(10,2)`, `VECTOR(3)` are parse errors), no `::`. A cast the type cannot read is an error; NULL stays NULL. FLOAT to INTEGER truncates. `CAST(int AS TIMESTAMP)` reads nanoseconds. `TYPEOF(x)` gives 'INTEGER' 'FLOAT' 'TEXT' 'BOOLEAN' 'TIMESTAMP' 'JSON' 'VECTOR' or 'NULL'.
 
-**JSON** (paths look like `$.a.b[0]`): `JSON_EXTRACT(j, path)` (scalars come back typed, missing paths give NULL) · `j -> 'k'` / `j -> 0` (JSON, can be chained), `j ->> 'k'` (TEXT); these take a key or an index, not a `$` path · `JSON_ARRAY_LENGTH(j[, path])` `JSON_ARRAY(v, ...)` `JSON_OBJECT(k, v, ...)` `JSON_TYPE`=`JSON_TYPEOF` `JSON_VALID(s)` (1/0) `JSON_KEYS(j)`.
+**JSON** (paths look like `$.a.b[0]`): `JSON_EXTRACT(j, path)` (scalars come back typed, missing paths give NULL) · `j -> 'k'` / `j -> 0` (JSON, can be chained), `j ->> 'k'` (TEXT); these take a key or an index, not a `$` path · `JSON_ARRAY_LENGTH(j[, path])` `JSON_ARRAY(v, ...)` `JSON_OBJECT(k, v, ...)` `JSON_TYPE`=`JSON_TYPEOF` `JSON_VALID(s)` (1/0) `JSON_KEYS(j)` · `JSON_SET(j, path, v, ...)` (replace or create) `JSON_INSERT` (create only) `JSON_REPLACE` (replace only) `JSON_REMOVE(j, path, ...)`.
 
 **Hash**: `MD5` `SHA1` `SHA256` `SHA384` `SHA512` (hex TEXT), `CRC32` (INTEGER).
 
@@ -223,22 +229,22 @@ Names are case-insensitive. NULL in gives NULL out. Positions are 1-based.
 
 **System**: `VERSION()` `SLEEP(sec)` `CURRENT_TRANSACTION_ID()` (NULL outside a transaction).
 
-**Aggregate**: `COUNT(*)` `COUNT([DISTINCT] x)` `SUM` `AVG` `MIN` `MAX` `FIRST(x [ORDER BY k])` `LAST(...)` `MEDIAN` `STDDEV`=`STDDEV_SAMP` `STDDEV_POP` `VARIANCE`=`VAR_SAMP` `VAR_POP` · `STRING_AGG([DISTINCT] x[, sep] [ORDER BY k])`=`GROUP_CONCAT` (default separator ',', no SEPARATOR keyword) · `ARRAY_AGG([DISTINCT] x [ORDER BY k])` gives a JSON array as TEXT and skips NULLs. Every aggregate takes `FILTER (WHERE c)`. `GROUPING(col)` works with ROLLUP, CUBE and GROUPING SETS, also inside expressions, HAVING and ORDER BY; `GROUPING(a, b)` gives one bit per argument.
+**Aggregate**: `COUNT(*)` `COUNT([DISTINCT] x)` `SUM` `AVG` `MIN` `MAX` `FIRST(x [ORDER BY k])` `LAST(...)` `MEDIAN` `STDDEV`=`STDDEV_SAMP` `STDDEV_POP` `VARIANCE`=`VAR_SAMP` `VAR_POP` (SUM, AVG, MEDIAN, STDDEV and VARIANCE take only INTEGER or FLOAT: TEXT or BOOLEAN is an error; count TRUEs with `COUNT(*) FILTER (WHERE b)`) · `STRING_AGG([DISTINCT] x[, sep] [ORDER BY k])`=`GROUP_CONCAT` (default separator ',', no SEPARATOR keyword) · `ARRAY_AGG([DISTINCT] x [ORDER BY k])` gives a JSON array as TEXT and skips NULLs. Every aggregate takes `FILTER (WHERE c)`. `GROUPING(col)` works with ROLLUP, CUBE and GROUPING SETS, also inside expressions, HAVING and ORDER BY; `GROUPING(a, b)` gives one bit per argument.
 
 **Window** (OVER is required): `ROW_NUMBER()` `RANK()` `DENSE_RANK()` `NTILE(n)` `PERCENT_RANK()` `CUME_DIST()` `LAG(x[, off[, dflt]])` `LEAD(...)` `FIRST_VALUE(x)` `LAST_VALUE(x)` `NTH_VALUE(x, n)`, plus any aggregate. Frames: `ROWS|RANGE BETWEEN ... AND ...` with UNBOUNDED PRECEDING, n PRECEDING, CURRENT ROW, n FOLLOWING or UNBOUNDED FOLLOWING. With ORDER BY, the default frame ends at the current row, so `LAST_VALUE` needs an explicit full frame. `WINDOW w1 AS (...), w2 AS (...)` works. Not supported: GROUPS, EXCLUDE, IGNORE NULLS, QUALIFY (filter in an outer query instead).
 
-**Table-valued**: `GENERATE_SERIES(start, stop[, step])` in FROM returns the column `value` (rename it with `AS g(n)`). Both bounds are inclusive. It works with integers, floats, and dates with a step string ('1 day', '2 hours', '30 min', '1 month'). A step in the wrong direction gives 0 rows. Arguments cannot read other FROM tables (no LATERAL). In a SELECT list it returns a JSON array as TEXT.
+**Table-valued**: `GENERATE_SERIES(start, stop[, step])` in FROM returns the column `value` (rename it with `AS g(n)`). Both bounds are inclusive. It works with integers, floats, and dates with a step string ('1 day', '2 hours', '30 min', '1 month'). A step in the wrong direction gives 0 rows. Arguments cannot read other FROM tables (no LATERAL). In a SELECT list it returns a JSON array as TEXT. `JSON_EACH(j[, path])` in FROM gives one row per element or member with the columns `"key"`, `value` and `type`; its arguments are constants or parameters, not another FROM table's column.
 
 ### Missing — use instead
 - DATE_PART/STRFTIME/DATE_FORMAT → `EXTRACT(F FROM ts)`, `TO_CHAR(ts, 'YYYY-MM')`; DATEDIFF('day',a,b)/TIMESTAMPDIFF/DATEADD/AGE → `DATEDIFF(b, a)`, `DATE_ADD(ts, n, 'unit')`, epoch subtraction
 - DATE()/TIME()/DATETIME()/TO_DATE/TO_TIMESTAMP/MAKE_DATE → `CAST(x AS TIMESTAMP)`, `DATE_TRUNC('day', x)`; FROM_UNIXTIME(s) → `DATE_ADD('1970-01-01', s, 'second')`; UNIX_TIMESTAMP() → `EXTRACT(EPOCH FROM NOW())`
 - LAST_DAY(d) → `DATE_SUB(DATE_ADD(DATE_TRUNC('month', d), 1, 'month'), 1)`; DAYOFWEEK/QUARTER()/WEEK() → `EXTRACT(DOW|QUARTER|WEEK FROM d)`; DAYNAME → `TO_CHAR(d, 'Day')`; GETDATE/SYSDATE/CURDATE/LOCALTIMESTAMP → `NOW()`, `CURRENT_DATE`
-- NVL/NVL2/IF()/DECODE → COALESCE, IIF, CASE; TRY_CAST/CONVERT → CAST (NULL on failure)
-- REGEXP_REPLACE/REGEXP_MATCHES/REGEXP_LIKE/SIMILAR TO → only boolean `s REGEXP 'p'`
+- NVL/NVL2/IF()/DECODE → COALESCE, IIF, CASE; TRY_CAST/CONVERT → CAST (an error on failure; test with `s REGEXP '^-?[0-9]+$'` first)
+- REGEXP_MATCHES/REGEXP_LIKE/SIMILAR TO → boolean `s REGEXP 'p'`; replace with REGEXP_REPLACE
 - INITCAP → `UPPER(LEFT(s, 1)) || LOWER(SUBSTRING(s, 2))`; LCASE/UCASE → LOWER/UPPER; MID → SUBSTRING; CHARACTER_LENGTH/LEN/OCTET_LENGTH → LENGTH; BTRIM → TRIM; CHR → CHAR; SPACE(n) → `REPEAT(' ', n)`; none: ASCII, FORMAT, PRINTF, TRANSLATE, HEX, SOUNDEX, SUBSTRING_INDEX, STRING_TO_ARRAY
 - RAND → RANDOM; DEGREES/RADIANS → `x * 180 / PI()`, `x * PI() / 180`; CBRT → `POWER(x, 1.0/3)`; none: ATAN, ASIN, ACOS, ATAN2, GCD
 - PERCENTILE_CONT/PERCENTILE_DISC/WITHIN GROUP → MEDIAN, or NTILE/PERCENT_RANK in a subquery; MODE() → `GROUP BY x ORDER BY COUNT(*) DESC LIMIT 1`
-- JSON_AGG/JSON_GROUP_ARRAY → ARRAY_AGG; none: JSON_SET, JSON_REMOVE, JSON_EACH, JSON_TABLE, UNNEST, JSON_OBJECT_AGG, JSON_BUILD_OBJECT (use JSON_OBJECT)
+- JSON_AGG/JSON_GROUP_ARRAY → ARRAY_AGG; UNNEST/JSON_ARRAY_ELEMENTS → JSON_EACH; none: JSON_TABLE, JSON_OBJECT_AGG, JSON_BUILD_OBJECT (use JSON_OBJECT)
 - BOOL_AND/BOOL_OR → `MIN|MAX(CASE WHEN c THEN 1 ELSE 0 END) = 1`; COUNT_IF → `COUNT(*) FILTER (WHERE c)`; ANY_VALUE → FIRST; MAX_BY(a, b) → `FIRST(a ORDER BY b DESC)`; none: CORR, COVAR_POP, PRODUCT, TOTAL
 - UUID()/GEN_RANDOM_UUID() → none (`MD5(CONCAT(RANDOM(), NOW()))` for a random key); none: LAST_INSERT_ID, DATABASE(), USER()
 

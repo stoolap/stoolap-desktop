@@ -43,7 +43,7 @@ SET isolation_level = 'READ COMMITTED';
 SET isolation_level = 'SNAPSHOT';
 ```
 
-Both `isolation_level` and `transaction_isolation` are accepted as variable names.
+Both `isolation_level` and `transaction_isolation` are accepted as variable names. `SET` with any other name is an error that names it, such as `unknown SET: isolationlevel. Known: isolation_level, transaction_isolation`.
 
 This setting affects:
 - **Auto-commit transactions** - Queries executed without an explicit transaction
@@ -52,7 +52,7 @@ This setting affects:
 
 The setting belongs to the connection (one `Database` handle). Another handle on the same database, including one from `db.clone()` or from opening the same DSN again, keeps its own level. `db.set_default_isolation_level(...)` sets the same value as `SET isolation_level`. A connection that never sets a level runs at READ COMMITTED.
 
-Inside an open transaction, `SET isolation_level` changes that transaction's level instead.
+Inside an open transaction, `SET isolation_level` changes that transaction's level instead. A READ COMMITTED transaction set to SNAPSHOT reads, from then on, the commits that were complete at that `SET`; a transaction that already reads a snapshot keeps it.
 
 ### Transaction-specific Isolation Level
 
@@ -123,8 +123,8 @@ In READ COMMITTED mode (the default):
 
 In SNAPSHOT mode:
 - A transaction sees its own uncommitted changes
-- A transaction sees only changes that were committed before the transaction started
-- Changes committed by other transactions after this transaction started are not visible
+- A transaction sees exactly the changes of the commits that were complete when it started
+- A commit still in progress when the transaction started stays invisible for the whole transaction, even after it completes; so do commits made after it started
 
 ## Transaction Operations
 
@@ -188,8 +188,10 @@ Stoolap uses optimistic concurrency control with lock-free design:
 
 1. Transactions proceed without acquiring any locks
 2. Multiple writers can work concurrently on different rows
-3. At commit time, the system checks for write-write conflicts
-4. If a conflict is detected, the transaction is aborted
+3. A write that meets another transaction's uncommitted change to the same row fails at once; it does not wait
+4. At commit time, a SNAPSHOT transaction checks for write-write conflicts
+
+Both fail with `Error::WriteConflict`, whose kind is `write_conflict` and for which `Error::is_retryable()` is true. The error names the table, and the row and the transaction holding it where they are known. A refused statement keeps nothing and leaves its transaction open, so it may be run again. A refused COMMIT rolls the transaction back: begin a new one and run its reads and writes again, since a second COMMIT finds no transaction and writes nothing. See [Error Handling](../getting-started/api-reference#error-handling).
 
 ### Write-Write Conflict Detection
 
@@ -198,7 +200,7 @@ For SNAPSHOT isolation, Stoolap implements write-write conflict detection to pre
 - When a transaction begins, it records a begin timestamp
 - When rows are modified, write timestamps are tracked
 - At commit time, if any row being written has a write timestamp greater than the transaction's begin timestamp, a conflict is detected
-- The transaction is aborted with: `transaction aborted due to write-write conflict`
+- The commit fails with `write conflict: row 1 of table 'accounts' was modified by another transaction`
 
 This ensures that concurrent transactions cannot overwrite each other's changes without detection.
 
@@ -206,7 +208,8 @@ This ensures that concurrent transactions cannot overwrite each other's changes 
 
 Conflicts are detected in the following scenarios:
 
-- **Write-Write Conflicts** (SNAPSHOT only) - When two transactions modify the same row
+- **Uncommitted Rows** (both levels) - When a write meets a row another open transaction changed
+- **Write-Write Conflicts** (SNAPSHOT only) - When a row the transaction writes was committed by another transaction after it began
 - **Primary Key Conflicts** - When two transactions try to insert rows with the same primary key
 - **Unique Constraint Conflicts** - When an insert or update violates a unique constraint
 
@@ -292,7 +295,7 @@ COMMIT; -- Success
 
 -- Connection 2
 UPDATE accounts SET balance = 800 WHERE id = 1;
-COMMIT; -- Fails with: transaction aborted due to write-write conflict
+COMMIT; -- Fails with: write conflict: row 1 of table 'accounts' was modified by another transaction
 ```
 
 In this example, both transactions read the same initial value (1000) but Connection 2's commit fails because Connection 1 already modified the row after Connection 2's transaction began.

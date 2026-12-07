@@ -39,7 +39,9 @@ SELECT SUM(amount) FROM orders;
 SELECT category, SUM(amount) FROM orders GROUP BY category;
 ```
 
-SUM follows the arithmetic of `+`. Over INTEGER values it returns the exact INTEGER sum; a BOOLEAN counts as 1 or 0. A running total may pass beyond the INTEGER range and come back, but a final sum outside it is an `Integer overflow` error, as `a + b` is. Once any value is FLOAT, the sum is FLOAT, and a sum that finite values take past the FLOAT range is a `Float overflow in SUM` error, as `1e308 + 1e308` is; a value that is already infinite or NaN gives that sum, as it does to `+`. The order in which FLOAT values are added is not specified: a large input is summed in parts, possibly on several threads, and each part rounds on its own. So the last bits of a FLOAT sum may differ from adding the rows one by one, and for a sum within rounding of the FLOAT range's limit, whether it overflows may differ too. NULL values are skipped, and SUM of no values is NULL.
+SUM follows the arithmetic of `+`. Over INTEGER values it returns the exact INTEGER sum. A running total may pass beyond the INTEGER range and come back, but a final sum outside it is an `Integer overflow` error, as `a + b` is. Once any value is FLOAT, the sum is FLOAT, and a sum that finite values take past the FLOAT range is a `Float overflow in SUM` error, as `1e308 + 1e308` is; a value that is already infinite or NaN gives that sum, as it does to `+`. The order in which FLOAT values are added is not specified: a large input is summed in parts, possibly on several threads, and each part rounds on its own. So the last bits of a FLOAT sum may differ from adding the rows one by one, and for a sum within rounding of the FLOAT range's limit, whether it overflows may differ too. NULL values are skipped, and SUM of no values is NULL.
+
+SUM, AVG, MEDIAN, STDDEV, STDDEV_POP, STDDEV_SAMP, VARIANCE, VAR_POP and VAR_SAMP take INTEGER and FLOAT values only. Any other value, a BOOLEAN or a TEXT holding digits included, is an error such as `SUM needs INTEGER or FLOAT, got TEXT`, as it is for `+`. Each value is checked as it is read, so an input with no value but NULL, such as an empty table or a TEXT column of NULLs, gives NULL. To count the rows a condition holds for, use `COUNT(*) FILTER (WHERE condition)`; a BOOLEAN column sums as `SUM(CAST(b AS INTEGER))`.
 
 ### AVG
 
@@ -156,7 +158,7 @@ FROM employees
 GROUP BY department;
 ```
 
-The separator is read for each row the call aggregates, as its value is, and each value after the first is preceded by the separator of its own row: `STRING_AGG(name, sep)` over the rows `('a', '-')`, `('b', '+')`, `('c', '/')` gives `a+b/c`. Under `ORDER BY` a value keeps its row's separator as the values are sorted, and under `DISTINCT` a row counts once for its value and separator together. The separator may read the row, a parameter or an enclosing query's row (a double-quoted name reads the column it names, and is its text only when no column carries it), and a function there that draws a new value per call, such as `RANDOM()`, draws one for each row; a row that `FILTER` drops or whose value is NULL adds nothing. It is turned into text as `CONCAT_WS` turns its separator, so `STRING_AGG(n, 0)` joins with `0` and `STRING_AGG(n, DATE '2024-01-01')` with `2024-01-01T00:00:00+00:00`. A NULL separator adds nothing, so `STRING_AGG(name, NULL)` gives `abc`. An error from evaluating the separator, such as an overflow, is reported only when there is a group or a window row to aggregate, as an expression in the select list is. Without a separator the values are joined with `,`.
+The separator is read for each row the call aggregates, as its value is, and each value after the first is preceded by the separator of its own row: `STRING_AGG(name, sep)` over the rows `('a', '-')`, `('b', '+')`, `('c', '/')` gives `a+b/c`. Under `ORDER BY` a value keeps its row's separator as the values are sorted, and under `DISTINCT` a row counts once for its value and separator together. The separator may read the row, a parameter or an enclosing query's row (a double-quoted name reads the column it names, and fails when no column carries it), and a function there that draws a new value per call, such as `RANDOM()`, draws one for each row; a row that `FILTER` drops or whose value is NULL adds nothing. It is turned into text as `CONCAT_WS` turns its separator, so `STRING_AGG(n, 0)` joins with `0` and `STRING_AGG(n, DATE '2024-01-01')` with `2024-01-01T00:00:00+00:00`. A NULL separator adds nothing, so `STRING_AGG(name, NULL)` gives `abc`. An error from evaluating the separator, such as an overflow, is reported only when there is a group or a window row to aggregate, as an expression in the select list is. Without a separator the values are joined with `,`.
 
 ### GROUP_CONCAT
 
@@ -186,6 +188,17 @@ FROM employees
 GROUP BY department;
 ```
 
+### Equal keys and DISTINCT under ORDER BY
+
+STRING_AGG, GROUP_CONCAT and ARRAY_AGG with an ORDER BY give one answer whatever order the rows are read in. Rows are ordered by the ORDER BY keys, then by the value itself, ascending, then by the row's separator. Among values that compare equal, an INTEGER comes before a FLOAT and `-0.0` before `0.0`:
+
+```sql
+-- Rows (k, name): (1, 'b'), (1, 'a'), (2, 'c')
+SELECT STRING_AGG(name, ',' ORDER BY k) FROM t;  -- a,b,c
+```
+
+Under DISTINCT, each distinct value stays at its first place in that order: over the rows `(k 3, x 5)`, `(k 1, x 5)`, `(k 2, x 7)`, `ARRAY_AGG(DISTINCT x ORDER BY k)` gives `[5,7]`. Without ORDER BY, the values come in the order the rows are read.
+
 ## Position Functions
 
 ### FIRST
@@ -213,6 +226,26 @@ SELECT department, LAST(name) FROM employees GROUP BY department;
 ```
 
 Note: LAST depends on the order of rows. Use ORDER BY in a subquery for deterministic results.
+
+### FIRST and LAST with ORDER BY
+
+An ORDER BY inside the call makes the answer independent of the order rows are read in:
+
+```sql
+SELECT device, FIRST(price ORDER BY ts), LAST(price ORDER BY ts)
+FROM readings GROUP BY device;
+```
+
+Rows with a NULL value are skipped. The rest are ordered by the ORDER BY keys and then by the value itself, ascending, so rows with equal keys still have one answer: FIRST takes the smallest value among them and LAST the largest. Among values that compare equal, an INTEGER comes before a FLOAT and `-0.0` before `0.0`.
+
+```sql
+-- Three rows at the same ts with prices 20, 10 and 30
+SELECT FIRST(price ORDER BY ts), LAST(price ORDER BY ts) FROM readings;  -- 10, 30
+```
+
+Each call orders its own rows, so on equal keys `FIRST(a ORDER BY ts)` and `FIRST(b ORDER BY ts)` may read their values from different rows.
+
+DISTINCT has no effect on FIRST and LAST: the first of the distinct values is the first value. `FIRST(DISTINCT x ORDER BY k)` answers as `FIRST(x ORDER BY k)` does.
 
 ## Using GROUP BY
 
@@ -251,6 +284,8 @@ Two rows share a group exactly when their keys are equal the way DISTINCT and UN
 - a TEXT, BOOLEAN or TIMESTAMP key never shares a group with a number, so `'1'`, `TRUE` and `1` are three groups.
 
 A group's key is the value of the first row that reached it. ROLLUP, CUBE and GROUPING SETS group each of their sets by the same rule.
+
+Under a `LIMIT`, a grouping may stop once it has the groups the `LIMIT` and `OFFSET` keep. With no `ORDER BY`, `HAVING`, `DISTINCT` or window function it makes no group past those, and a grouping that reads the groups in the order of a column's index stops once it has them. A group it never makes is never computed, so a value that would fail in its rows, such as a `SUM` passing the INTEGER range, raises no error. A grouping that computes every group before it returns one raises an error in any of them. When the table computes the groups itself and one of them fails, the statement's rows are grouped again: that grouping raises the error of the first failing group in the order the rows come, and under a `LIMIT` it may stop before that group and answer. A statement with a subquery, or with a function that gives a new value at each call such as `RANDOM()`, keeps the table's error, as grouping again would call it again. Which grouping a statement takes depends on its table, its indexes and its rows, so the same statement may answer at one time and fail at another; without an `ORDER BY`, which groups it returns is unspecified.
 
 ## Using HAVING
 

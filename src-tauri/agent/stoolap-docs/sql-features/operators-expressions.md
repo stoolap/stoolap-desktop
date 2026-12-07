@@ -63,7 +63,7 @@ The error comes as early as the type is known:
 
 An error a condition raises on a row, such as an `Integer overflow` from `ABS`, fails the statement, for `SELECT`, `UPDATE` and `DELETE`, on recent and on checkpointed rows alike. `AND` and `OR` evaluate their operands left to right and stop at the first one that decides the result, so `WHERE id = 1 OR ABS(x) >= 0` raises nothing for the row with `id = 1`, while `WHERE ABS(x) >= 0 OR id = 1` fails on it. An INTEGER operand decides as a condition does: `0 AND ABS(x) >= 0` is false and `1 OR ABS(x) >= 0` is true, and neither reads `x`. `NOT` passes an error on. A row an index or a `LIMIT` leaves unread is never asked, so it raises nothing.
 
-That order holds for the operands asked of one row. The conjuncts of a `WHERE`, the parts its `AND`s join, may be asked in the order the plan chooses: a conjunct the table scan applies, such as `n = 1`, runs before one kept in memory, and the semantic cache can answer from the rows a cached conjunct already selected. A row such a conjunct excludes is never asked the others, so `WHERE 'x' REGEXP p AND n = 1` raises nothing for a row with `n = 0` whose `p` is not a valid pattern, where `SELECT 'x' REGEXP p AND n = 1` fails on it. Whether such an error is raised can therefore depend on the plan and on what the cache holds; the rows a statement returns do not.
+That order holds for the operands asked of one row. The conjuncts of a `WHERE`, the parts its `AND`s join, may be asked in the order the plan chooses: a conjunct the table scan applies, such as `n = 1`, runs before one kept in memory; among those the scan applies, one that can raise an error, such as `ABS(x) >= 0`, runs after those that cannot; and the semantic cache can answer from the rows a cached conjunct already selected. A row such a conjunct excludes is never asked the others, so `WHERE 'x' REGEXP p AND n = 1` raises nothing for a row with `n = 0` whose `p` is not a valid pattern, where `SELECT 'x' REGEXP p AND n = 1` fails on it. Whether such an error is raised can therefore depend on the plan and on what the cache holds; the rows a statement returns do not.
 
 A function of your own that writes to its transaction from inside a WHERE is not covered yet; see [Known Limitations]({{ '/docs/development/known-limitations/' | relative_url }}).
 
@@ -89,12 +89,14 @@ INTEGER arithmetic is exact. A result outside the INTEGER range is an `Integer o
 
 An operation with a FLOAT operand is FLOAT arithmetic. When both operands are finite and the result of `+`, `-`, `*` or `/` is not, the statement fails with `Float overflow in arithmetic operation: 1e308 and 10`, wherever the expression stands: the SELECT list, WHERE, HAVING, ORDER BY, an aggregate's or a window's argument, an UPDATE or an INSERT. An operand that is already infinite, read from a stored value or written as `CAST('inf' AS FLOAT)`, gives an infinite result as before. Dividing by zero returns NULL.
 
+The operands of `+`, `-`, `*`, `/`, `%` and unary `-` are INTEGER, FLOAT or NULL; a NULL operand gives NULL. Any other operand is an error naming its type, wherever the expression stands: `'42' + 1`, `s * 2` over a TEXT column and `TRUE + 1` fail with `arithmetic needs INTEGER or FLOAT, got TEXT` (or `BOOLEAN`). A text holding a number is not converted; write `CAST(s AS INTEGER)`. A timestamp is the exception: it adds or subtracts an INTEGER number of days, an INTERVAL or text that reads as one, and subtracting two timestamps gives their difference, as [Date and Time]({% link _docs/data-types/date-and-time.md %}) describes. An operand from a column is checked on the rows the expression is computed for, so a table with no rows raises nothing.
+
 ## Bitwise Operators
 
 | Operator | Description | Example |
 |----------|-------------|---------|
-| `&` | Bitwise AND | `SELECT flags & 0x0F` |
-| `\|` | Bitwise OR | `SELECT flags \| 0x10` |
+| `&` | Bitwise AND | `SELECT flags & 15` |
+| `\|` | Bitwise OR | `SELECT flags \| 16` |
 | `^` | Bitwise XOR | `SELECT a ^ b` |
 | `~` | Bitwise NOT | `SELECT ~flags` |
 | `<<` | Left shift | `SELECT 1 << 4` (returns 16) |
@@ -380,11 +382,11 @@ FROM order_items;
 
 ```sql
 -- Check if specific bit is set
-SELECT * FROM permissions WHERE (flags & 0x04) = 0x04;  -- Check bit 2
+SELECT * FROM permissions WHERE (flags & 4) = 4;  -- Check bit 2
 
 -- Set a bit
-UPDATE permissions SET flags = flags | 0x04 WHERE user_id = 1;
+UPDATE permissions SET flags = flags | 4 WHERE user_id = 1;
 
 -- Clear a bit
-UPDATE permissions SET flags = flags & ~0x04 WHERE user_id = 1;
+UPDATE permissions SET flags = flags & ~4 WHERE user_id = 1;
 ```
