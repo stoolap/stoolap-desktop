@@ -4237,7 +4237,7 @@ dependencies = [
 
 [[package]]
 name = "stoolap-desktop"
-version = "0.5.21"
+version = "0.5.22"
 dependencies = [
  "block2",
  "flate2",

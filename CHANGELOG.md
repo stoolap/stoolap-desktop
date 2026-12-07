@@ -4,6 +4,11 @@ Each release's section is its release note: the release workflow publishes it
 on the GitHub release and in the update notice the app shows. Add the section
 before tagging; the release fails without one.
 
+## v0.5.22
+
+### Agent
+- Windows: the agent starts Claude Code again. It failed with "The filename or extension is too long. (os error 206)", because its instructions no longer fit on a Windows command line; they now go to Claude Code in a file.
+
 ## v0.5.21
 
 ### Stoolap 0.5.2
