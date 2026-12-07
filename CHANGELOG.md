@@ -4,6 +4,19 @@ Each release's section is its release note: the release workflow publishes it
 on the GitHub release and in the update notice the app shows. Add the section
 before tagging; the release fails without one.
 
+## v0.5.21
+
+### Stoolap 0.5.2
+- Stoolap Desktop runs on Stoolap 0.5.2: TIMESTAMP from year 0000 to 9999, REGEXP_REPLACE, JSON_SET, JSON_INSERT, JSON_REPLACE, JSON_REMOVE and JSON_EACH. More aggregates and joins are computed in the table's storage, and large transactions load in about half the memory. See the [engine's release notes](https://github.com/stoolap/stoolap/releases/tag/v0.5.2).
+- **A database this version has opened does not open in Stoolap Desktop 0.5.20 or earlier**, nor in anything else built on Stoolap 0.5.1. Copy the database's folder first if you may need to go back. The first open moves older tables once.
+- Some SQL answers differently, mostly where 0.5.1 answered NULL or ignored a mistake. These are now errors: a double-quoted word that names no column (write text in single quotes), arithmetic or SUM and AVG on text, a CAST that cannot convert, an unknown PRAGMA or SET, AUTO_INCREMENT on a column other than the INTEGER PRIMARY KEY, and a FROM that names one table twice. `KEY` is a reserved word.
+
+### Errors
+- A write that meets another transaction's uncommitted write fails at once with a write conflict. The message now says that running it again, once the other transaction has ended, can succeed.
+
+### Agent
+- The agent's Stoolap documentation and SQL guide describe 0.5.2: the new functions, the timestamp range, and the answers that changed.
+
 ## v0.5.20
 
 ### Look and feel

@@ -210,10 +210,10 @@ impl DbManager {
             Some(p) => db.query(sql, json_to_params(&p)),
             None => db.query(sql, ()),
         }
-        .map_err(|e| e.to_string())?;
+        .map_err(engine_error)?;
         let columns: Vec<String> = rows.columns().iter().map(|c| c.to_string()).collect();
         let rows = rows
-            .map(|row| row.map(|r| r.into_inner()).map_err(|e| e.to_string()))
+            .map(|row| row.map(|r| r.into_inner()).map_err(engine_error))
             .collect::<Result<Vec<_>, _>>()?;
         let time = start.elapsed().as_secs_f64() * 1000.0;
         let time = (time * 100.0).round() / 100.0;
@@ -230,9 +230,9 @@ impl DbManager {
         let start = Instant::now();
         let changes = if let Some(p) = params {
             let param_vec = json_to_params(&p);
-            db.execute(sql, param_vec).map_err(|e| e.to_string())?
+            db.execute(sql, param_vec).map_err(engine_error)?
         } else {
-            db.execute(sql, ()).map_err(|e| e.to_string())?
+            db.execute(sql, ()).map_err(engine_error)?
         };
         let time = start.elapsed().as_secs_f64() * 1000.0;
         let time = (time * 100.0).round() / 100.0;
@@ -356,6 +356,19 @@ impl DbManager {
             }
         }
         Ok(())
+    }
+}
+
+/// Appended to an error that running the statement again may cure, such as
+/// a write that met another transaction's write
+pub const RUN_AGAIN: &str = " Another transaction was in the way: run it again once that one has ended.";
+
+/// The engine's error as the user reads it
+fn engine_error(e: stoolap::Error) -> String {
+    if e.is_retryable() {
+        format!("{}.{RUN_AGAIN}", e.to_string().trim_end_matches('.'))
+    } else {
+        e.to_string()
     }
 }
 
@@ -602,6 +615,27 @@ mod tests {
         assert_eq!(changed.changes, 1);
         let left = DbManager::query_on(&db, "SELECT n FROM t ORDER BY id", None).unwrap().rows;
         assert_eq!(left, vec![vec![json!(3)], vec![json!(2)]]);
+    }
+
+    #[test]
+    fn a_write_conflict_says_it_can_be_run_again() {
+        let db = Database::open_in_memory().unwrap();
+        DbManager::execute_on(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)", None).unwrap();
+        DbManager::execute_on(&db, "INSERT INTO t VALUES (1, 0)", None).unwrap();
+        let other = db.clone();
+        DbManager::execute_on(&other, "BEGIN", None).unwrap();
+        DbManager::execute_on(&other, "UPDATE t SET v = 1 WHERE id = 1", None).unwrap();
+
+        let err = DbManager::execute_on(&db, "UPDATE t SET v = 2 WHERE id = 1", None).unwrap_err();
+        assert!(err.starts_with("write conflict: "), "{err}");
+        assert!(err.ends_with(RUN_AGAIN), "{err}");
+        let err = DbManager::query_on(&db, "UPDATE t SET v = 2 WHERE id = 1 RETURNING v", None).unwrap_err();
+        assert!(err.ends_with(RUN_AGAIN), "{err}");
+
+        // A failure that running again won't fix says nothing of the kind
+        DbManager::execute_on(&other, "ROLLBACK", None).unwrap();
+        let err = DbManager::execute_on(&db, "UPDATE t SET v = NULL WHERE id = 1", None).unwrap_err();
+        assert_eq!(err, "not null constraint failed for column v");
     }
 
     #[test]

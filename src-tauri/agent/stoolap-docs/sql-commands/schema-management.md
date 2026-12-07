@@ -232,7 +232,7 @@ Under the hood, Stoolap's schema management is implemented with the following co
 - Table metadata is stored in a structured format that tracks column definitions, constraints, and indexes
 - Schema changes are performed atomically, ensuring consistency
 - The parser and executor collaborate to implement DDL operations
-- Indexes are created in a non-blocking way when possible
+- Reads never wait for `CREATE INDEX`. Commits that write the table wait while the new index is filled from the table's rows in memory (every row of an in-memory database, the rows not yet written to disk otherwise), so the index holds every committed row and judges every later commit. A `UNIQUE` index reads the keys of the rows already on disk before that, with commits running. An HNSW index also takes the vectors of the rows on disk while commits wait, so on a table with rows on disk, commits wait while its whole graph is built
 
 ## Best Practices
 
@@ -248,4 +248,4 @@ Under the hood, Stoolap's schema management is implemented with the following co
 - Currently, online schema changes for large tables may temporarily block writes
 - There are limits on the number of columns and indexes per table for performance reasons
 - A table name names a directory of the database, so it takes at most 255 bytes and cannot be `.` or `..` or hold `/`, `\` or NUL; `CREATE TABLE` and `ALTER TABLE ... RENAME TO` refuse one that does. The name of an HNSW index names a file the same way and takes at most 226 bytes.
-- Every other name (a column, an index, a view, the index a `UNIQUE` or foreign key column gets), the text of a `CHECK` or `DEFAULT` and a column's default value take at most 65,535 bytes. The text counted is the one stored, which writes each operator in parentheses, so it is longer than the text written. A statement past a limit is refused before it changes anything.
+- Every other name (a column, an index, a view, the index a `UNIQUE` or foreign key column gets), the text of a `CHECK` or `DEFAULT` and a column's default value take at most 65,535 bytes. The name of a column `ALTER TABLE ... ADD COLUMN` adds takes at most 65,533 bytes in lowercase, as the table's history keeps it with a two-byte mark. The text counted is the one stored, which writes each operator in parentheses, so it is longer than the text written. A statement past a limit is refused before it changes anything.

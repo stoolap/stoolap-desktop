@@ -986,4 +986,45 @@ mod guide_tests {
             }
         }
     }
+
+    /// What the guide says the engine answers, where 0.5.2 changed it
+    #[test]
+    fn the_guide_states_the_engines_answers() {
+        use crate::db::DbManager;
+        use serde_json::json;
+        let db = Database::open_in_memory().unwrap();
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT, b BOOLEAN)", ()).unwrap();
+        db.execute("INSERT INTO t VALUES (1, '42', TRUE)", ()).unwrap();
+        for sql in [
+            "SELECT '42' + 1",
+            "SELECT TRUE + 1",
+            "SELECT s + 1 FROM t",
+            "SELECT CAST('abc' AS INTEGER)",
+            "SELECT CAST('3.7' AS INTEGER)",
+            "SELECT CAST(TIMESTAMP '2024-01-01 00:00:00' AS INTEGER)",
+            "SELECT \"nope\" FROM t",
+            "SELECT 1 FROM t, t",
+            "SELECT 0x1F",
+            "SELECT SUM(s) FROM t",
+            "SELECT SUM(b) FROM t",
+            "SELECT $1, ?",
+            "PRAGMA no_such_pragma",
+            "SET no_such_setting = 1",
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER AUTO_INCREMENT)",
+        ] {
+            let ran = db.query(sql, ()).and_then(|rows| rows.collect::<Result<Vec<_>, _>>());
+            assert!(ran.is_err(), "the guide says `{sql}` is an error");
+        }
+        db.execute("CREATE TABLE ts (id INTEGER PRIMARY KEY, at TIMESTAMP)", ()).unwrap();
+        assert!(db.execute("INSERT INTO ts VALUES (1, '1500-01-01 00:00:00.000000001')", ()).is_err());
+        db.execute("INSERT INTO ts VALUES (2, '1500-01-01 00:00:00.000001')", ()).unwrap();
+        let one = |sql: &str| DbManager::query_on(&db, sql, None).unwrap().rows[0][0].clone();
+        assert_eq!(one("SELECT CAST(NULL AS INTEGER)"), json!(null));
+        assert_eq!(one("SELECT REGEXP_REPLACE('a1b22', '[0-9]+', '#')"), json!("a#b#"));
+        assert_eq!(one("SELECT REGEXP_REPLACE('a1b22', '[0-9]+', '#', '')"), json!("a#b22"));
+        assert_eq!(one("SELECT REGEXP_REPLACE('Aa', 'a', '-', 'gi')"), json!("--"));
+        assert_eq!(one("SELECT CAST('2016-12-31 23:59:60' AS TIMESTAMP)"), json!("2017-01-01T00:00:00+00:00"));
+        assert_eq!(one("SELECT CAST('0001-01-01 00:00:00' AS TIMESTAMP)"), json!("0001-01-01T00:00:00+00:00"));
+        assert_eq!(one("SELECT COUNT(*) FILTER (WHERE b) FROM t"), json!(1));
+    }
 }

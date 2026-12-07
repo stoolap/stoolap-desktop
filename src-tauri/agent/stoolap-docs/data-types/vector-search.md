@@ -36,6 +36,8 @@ VALUES (1, 'Hello world', '[0.1, 0.2, 0.3, ...]');
 
 Dimension count is validated on insert. Providing a vector with the wrong number of dimensions will return an error.
 
+A VECTOR column holds only finite components. Writing a vector with a `NaN` or `Infinity` component, by INSERT, UPDATE, `ON CONFLICT DO UPDATE`, COPY, a column's DEFAULT, `CREATE TABLE ... AS SELECT` or `ALTER TABLE ... MODIFY COLUMN`, returns an error naming the column, such as `VECTOR column 'embedding' cannot hold NaN or Infinity (component 3)`. A vector literal used only in a query, such as the query vector of a distance function, is not checked.
+
 ### NULL Handling
 
 VECTOR columns accept NULL values like any other column:
@@ -53,6 +55,8 @@ Stoolap provides three distance metrics for comparing vectors:
 | `VEC_DISTANCE_L2(a, b)` | Euclidean distance | 0 to infinity | General-purpose similarity |
 | `VEC_DISTANCE_COSINE(a, b)` | Cosine distance (1 - cosine similarity) | 0 to 2 | Text embeddings, normalized vectors |
 | `VEC_DISTANCE_IP(a, b)` | Negative inner product distance (-dot product) | varies | Maximum inner product search |
+
+The cosine distance of a zero vector to any vector is 1, and a cosine distance with a `NaN` or `Infinity` component is `NaN`, which ranks after every other in a nearest neighbor search, with or without an HNSW index. The L2 and inner product distances give what their arithmetic gives, `NaN` or an infinity by the components: `VEC_DISTANCE_L2('[inf]', '[1]')` = `Infinity` and `VEC_DISTANCE_IP('[inf]', '[1]')` = `-Infinity`, while `VEC_DISTANCE_L2('[inf]', '[inf]')` and `VEC_DISTANCE_IP('[inf]', '[0]')` are `NaN`.
 
 ### Examples
 
@@ -149,7 +153,9 @@ ORDER BY VEC_DISTANCE_L2(embedding, '[...]')
 LIMIT 10;
 ```
 
-A column holds one index. Its metric decides which distance function the index serves; a query with another distance function scans.
+A column holds one index. Its metric decides which distance function the index serves; a query with another distance function scans. A query vector with a `NaN` or `Infinity` component scans as well, since its distances give the graph no order to follow; `EXPLAIN` still names the index.
+
+The index measures distances in single precision, where the distance functions use double precision, so the index can rank as equal two distances that differ only past single precision: against `[1,0]`, a cosine index finds `[1,0.0001]` and `[1,0.0002]` both at 0, where `VEC_DISTANCE_COSINE` gives about 5e-9 and 2e-8. A cosine index takes its sums again in double precision when a squared norm would be 0, subnormal or infinite in single precision, so components past about 1.8e19 or below about 1e-19 keep their real distance. An L2 index cannot tell apart vectors whose distance from the query passes about 1.8e19, and an inner product index those whose inner product with it passes about 3.4e38: the index ranks them as equal, where the distance functions, computed in double precision, order them.
 
 ### How HNSW Works
 
@@ -201,8 +207,8 @@ SELECT VEC_TO_TEXT(embedding) FROM embeddings WHERE id = 1;
 
 - **Vector data** is fully persisted through WAL and snapshots, like any other data type
 - **HNSW index definitions** are persisted in WAL (index metadata includes m, ef_construction, ef_search, and metric)
-- **HNSW graph structure** is serialized to binary files during snapshots for fast recovery, avoiding expensive graph rebuilds on restart
-- On recovery, if a graph file is found, it is loaded directly; otherwise the graph is rebuilt from table data
+- **HNSW graph structure** is not written to disk: each open rebuilds the graph from the table's data, so opening a database takes longer as the number of indexed vectors grows
+- A database that still carries a graph file written by an older version loads it instead of rebuilding
 
 ## Performance
 

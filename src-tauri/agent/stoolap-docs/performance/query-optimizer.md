@@ -65,8 +65,12 @@ On sealed (cold) data, zone maps and per-column bloom filters skip row groups th
 | Method | When |
 |--------|------|
 | Index nested loop | one side is a table whose primary key or an index covers its join column: the other side is read and each of its rows probes that key |
-| Hash join | an equality condition: a hash table is built on one side and the other side probes it; on the general path a bloom filter of the build keys skips probe rows early |
+| Hash join | an equality condition whose one side reads only the left input's columns and whose other side reads only the right input's, each a column or an expression such as `b.ts = a.ts + INTERVAL '1 hour'`: a hash table is built on one side and the other side probes it; on the general path a bloom filter of the build keys skips probe rows early |
 | Nested loop | no equality condition, a side with no rows, or a side so small that comparing every pair costs less than building a hash table |
+
+A key expression is computed once for each row of its side. Its equality is checked for each pair instead when a side draws a new value per call (`RANDOM()`), holds a subquery or a row value, or fails on one of its rows. A hash join under a small `LIMIT` streams the side it does not build on, so it keys on an expression only of the side it builds on, met by a column of a table on the streamed side, and only when no equality of two columns keys it: with a column key, the expression is checked for the pairs the key finds until the `LIMIT` is met.
+
+The rest of the `ON` condition is checked for each pair the keys match before the pair's joined row is made, so a join whose keys match many pairs and whose other conditions keep few holds only the rows it keeps.
 
 Between a hash join and a nested loop, the run decides from the number of rows each side actually returned. For an outer join the hash table is built on the side whose rows may go unmatched (the right side of a `LEFT` or `FULL JOIN`, the left side of a `RIGHT JOIN`), so the kept side streams through it; for an inner join, on the smaller side.
 
@@ -205,7 +209,7 @@ These choices are made by rule, not by estimated cost:
 
 - **Join order** is the written order outside a run of `INNER JOIN`s over tables (see [Join Order](#join-order)), and for every table of a `SELECT *`. There, a selective table written last makes every earlier join read rows the filter later drops.
 - **Index or scan**: an index is read even when the one holding the fewest rows holds most of the table's rows, where a scan would be cheaper on hot data.
-- **Ordered reads under LIMIT** walk the index even when the WHERE matches rows only far along it, where filtering first and sorting the few matches would be cheaper.
+- **Ordered reads under LIMIT** walk the index even when the WHERE matches rows only far along it, where filtering first and sorting the few matches would be cheaper. The top-k read of sealed rows (`TopK`) is the exception for a WHERE with an equality on another indexed column. Once its walk has passed 65,536 sealed rows (a row group the zone maps rule out counts none), it judges the rest by the share of rows the WHERE kept so far, and judges again each time the rows it has passed double. The rows left are counted by the zone maps alone, so the judgment reads no file, until a volume is priced: the volumes are priced one at a time while the walk left still costs more, a priced volume counts the range its own read takes, and a volume whose zone maps, or whose read's range, leave the walk no row group is neither priced nor read, nor is one whose groups the rows kept since have all ruled out. If the rows left to walk cost more than reading the volumes' rows the WHERE passes, it stops walking. That read skips the volumes the rows already kept rule out, as the walk does, and takes each other volume as the WHERE's own read would: the rows the index's side file finds for the key, or the whole volume where the file holds no entry for the key's index or holds the key for more than a twentieth of the volume's rows. It keeps the best of those rows beside the hot rows it already holds, with ties broken by row id as the walk breaks them, and reads a row's other columns only once it is past the `OFFSET`. It does so only for a WHERE that cannot raise an error, whose errors would otherwise come in a different order.
 
 ## Best Practices
 

@@ -113,14 +113,16 @@ Cold volumes are the primary persistence mechanism. Each table is logically: **H
 
 The background checkpoint thread periodically seals hot buffer rows into cold segments:
 
-1. **Seal**: When a table accumulates enough committed rows in hot (100K for first seal, 10K incremental), the rows are written to a columnar `.vol` file in `volumes/<table>/`
+1. **Seal**: When a table accumulates enough committed rows in hot (100K for first seal, 10K incremental), the rows are written to a columnar `.vol` file in the table's directory under `volumes/`
 2. **Remove from hot**: Sealed rows are removed from the B-tree and hot indexes
 3. **Register segment**: The new cold segment is registered in the segment manager
 4. **Persist manifest**: The manifest (volume list, tombstones, checkpoint LSN) is written to disk
 
-On clean shutdown, a force checkpoint seals ALL remaining hot rows regardless of threshold.
+Steps 2 and 3 wait for the statements writing to the table. A table still written after 2 seconds is not sealed in that cycle: its rows stay hot, kept by the WAL, until a later checkpoint. A COPY that writes its rows into volumes does the same. When the table is still written after 2 seconds, it loads its rows through the table instead. A table under constant long writes may therefore stay hot for several cycles.
 
-When snapshot isolation transactions are active, seal uses a cutoff filter: only rows committed before the earliest snapshot's `begin_seq` are sealed. Rows committed after stay in the hot buffer where MVCC visibility handles them correctly. This allows seal and compaction to proceed during long-running snapshot transactions instead of being blocked entirely.
+On clean shutdown, a force checkpoint seals ALL remaining hot rows regardless of threshold. A session that wrote nothing since the last checkpoint, or since an open whose log held only the catalog, skips it: once the commits in flight have finished, no hot row, no WAL record, no moved AUTO_INCREMENT counter and no manifest is pending, so the close leaves every file as it is.
+
+When snapshot isolation transactions are active, seal uses a cutoff filter: only rows of commits that every open snapshot sees are sealed. Rows of other commits stay in the hot buffer where MVCC visibility handles them correctly. This allows seal and compaction to proceed during long-running snapshot transactions instead of being blocked entirely.
 
 ### Per-Volume Skip Sets (Deduplication)
 
@@ -142,8 +144,8 @@ No separate deduplication step is needed.
 When a cold row is deleted or updated, a versioned tombstone is recorded as a `(row_id, commit_seq)` pair:
 
 - **Per-transaction pending**: Tracked on the segment manager, applied at commit with the transaction's commit sequence
-- **Committed tombstones**: Stored in the manifest (V8 format, with a CRC-32C; V6 and V7 manifests still read), persisted atomically
-- **Snapshot isolation**: A snapshot transaction at `begin_seq=N` only sees tombstones with `commit_seq <= N`. Newer tombstones are invisible, so the original cold row remains visible to the older snapshot. Auto-commit transactions see all tombstones.
+- **Committed tombstones**: Stored in the manifest (version 9, with a CRC-32C; versions 6 to 8 still read), persisted atomically
+- **Snapshot isolation**: A snapshot transaction sees a tombstone only when its commit was complete as the snapshot began, the same commits whose hot rows it sees. Other tombstones are invisible, so the original cold row remains visible to the older snapshot. Auto-commit transactions see all tombstones.
 - **Cleared after compaction**: Rows are physically removed from the merged volume
 - **Cleared after seal**: When sealed row_ids overlap with existing tombstones, those tombstones are removed (the new volume is authoritative)
 
@@ -165,7 +167,7 @@ The compaction process:
 5. Atomically register all new volumes and remove old ones (no visibility gap)
 6. Clear tombstones for row_ids in the merged volumes
 7. Persist manifest before deleting old volume files (crash safety)
-8. Cutoff-filtered during snapshot isolation: only rows committed before the earliest snapshot's begin_seq are compacted. Post-snapshot tombstones are preserved. Volume seal_seq metadata tracks when each volume was created for compaction eligibility
+8. Cutoff-filtered during snapshot isolation: only rows of commits every open snapshot sees are compacted. Tombstones of other commits are preserved. Volume seal_seq metadata tracks when each volume was created for compaction eligibility
 
 ### What Volumes Optimize
 
@@ -174,7 +176,7 @@ Frozen volumes store data column by column with multiple query acceleration tech
 - **Startup**: Loading cold data from volumes takes milliseconds instead of seconds
 - **Aggregation without WHERE**: `SELECT SUM(x), MIN(x), MAX(x), AVG(x), COUNT(*)` answers from pre-computed per-volume statistics without scanning any row data
 - **Filtered aggregation (columnar pushdown)**: `SELECT SUM(x) FROM t WHERE col > 10` evaluates predicates and accumulates aggregates directly on raw i64/f64 arrays. Zero Value or Row object construction. Dictionary-encoded text equality predicates resolve to u32 dict_id comparisons
-- **Grouped aggregation**: `SELECT exchange, COUNT(*) FROM t GROUP BY exchange` uses dictionary-indexed accumulator arrays for text columns (zero hashing in the inner loop) and FxHashMap for integer/timestamp columns
+- **Grouped aggregation**: `SELECT exchange, COUNT(*) FROM t GROUP BY exchange` uses dictionary-indexed accumulator arrays for text columns (zero hashing in the inner loop) and FxHashMap for integer/timestamp columns. A key that is an expression of one such column, such as `GROUP BY amount / 100`, `GROUP BY LENGTH(name)` or `GROUP BY EXTRACT(YEAR FROM ts)`, is computed once per distinct key in each volume, the values of all the statement's keys together, only for the rows the statement reads; a key reading a parameter reads the one each run binds; a key that reads a subquery, a function an application registered or a function whose answer changes between calls is grouped by hash, and so is a key that gives a FLOAT, or NULLs of two types, on any row, a key beside a FLOAT key column or under a `MIN` or `MAX` of a FLOAT column or of an expression, a key under a `LIMIT` that may stop before every group is read, and a statement under a computed key whose key or aggregate fails on a row, which then fails as that grouping fails
 - **DISTINCT**: `SELECT DISTINCT exchange FROM t` extracts unique values from per-volume dictionary metadata without scanning rows
 - **ORDER BY PK + LIMIT**: `SELECT * FROM t ORDER BY id LIMIT 10` uses a k-way merge across sorted volume row_ids and the hot buffer B-tree, stopping after the requested rows
 - **IN list pruning**: `WHERE id IN (1, 2, 3)` derives min/max bounds from the IN values for zone-map pruning
@@ -189,7 +191,7 @@ Frozen volumes store data column by column with multiple query acceleration tech
 ```
 /path/to/database/
   volumes/
-    table_name/
+    0123456789abcdef0123456789abcdef/   # One table, named by its id
       vol_00064d50e5946141.vol    # Sealed cold segment
       vol_00064d50e5946141.sidx   # Secondary index side file of that segment
       manifest.bin                # Segment metadata (volumes, tombstones, checkpoint LSN)
@@ -197,7 +199,11 @@ Frozen volumes store data column by column with multiple query acceleration tech
 
 Volume files are written in the V5 format. A 16-byte header is followed by the column blocks, laid out row group by row group, then the metadata sections (columns, row groups, dictionary, row ids, zone maps, bloom filters, statistics, and for a volume whose row ids do not ascend, as a clustered table's do not, the positions in row id order), a section table and a fixed 32-byte footer that locates the table. Every section and every block carries its own CRC-32C. Every row group of a volume but its last holds the same number of rows, a power of two. The writer decides it as the first group fills: at 1,024 rows and at each doubling up to 65,536, it measures the widest column's decoded block, and when the next doubling would take it past 8 MiB, that row count is the volume's group size; otherwise the groups hold 65,536 rows. Narrow rows keep 65,536 rows a group whatever their number of columns; a JSON column of about 3 KB a row gives 2,048. Opening a volume reads the footer, the section table and the sections, and checks each of their checksums. Two parts wait for their first use. A column's bloom filter is read from the file and checked on the first equality probe of that column; the open reads only the filters' directory, which carries a checksum of its own. A volume that a seal or a compaction has just written keeps no filter in memory either: its filters are read from its file the same way. Filters no probe has used for three eviction passes of an idle volume are let go, and read again on the next probe. A text column's dictionary entries are built on the column's first use, from text the open has already read and checked. A volume's positions in row id order are read and checked on its first lookup by row id; a reader that finds them missing or not matching sorts the row ids instead. A block is checked each time it is read from the file. A damaged footer, section table or section makes the volume's table unavailable at open. A damaged block fails the statements that read it, with an error naming the volume file, the column and the row group, and a damaged bloom filter fails the statements that probe it; neither is skipped to answer without its rows, and the table stays open for the statements that do not need them. `PRAGMA VERIFY` reads and checks every volume file whole, past the decoded row group cache, and reports each one as ok, damaged or unreadable without changing anything. Bloom filters are serialized alongside the volume data (no rebuild on load).
 
-Volume files written before V5 (the V4 format, with one CRC32 over the whole file checked at open) remain readable. Compaction rewrites them as V5 in the background, one V4 volume per table in each cycle on top of its other work, so a database moves to V5 over its first cycles after the upgrade without a separate step. Earlier versions of Stoolap cannot read V5 files or V8 manifests. Once this version has written a manifest, which its first checkpoint does, an earlier version refuses to open the database with an error that names the manifest version. Copy the database directory before upgrading if you may need to go back.
+Each table gets a random 128-bit id when it is created, and its directory under `volumes/` is named by the id. `CREATE TABLE` makes the directory and an empty `manifest.bin` durable before it writes its log record, and the record and every checkpoint's copy of the catalog carry the id. `ALTER TABLE ... RENAME TO` changes the catalog only: the files stay where they are, and the manifest records the new name at the next checkpoint.
+
+A table created by an earlier version has its directory named after the table. It gets an id, and its directory moves to the id's, at the first open that finds every row in the volume files and nothing but the checkpoint's copy of the catalog after them in the log, which is how a clean close leaves a database. No file is copied or rewritten apart from the manifest, and a crash during the move is finished by the next open. A database that was not closed cleanly opens with its directories as they were and moves at the open after its next clean close. Until a table has its id, `ALTER TABLE ... RENAME TO` refuses it with an error that says to close the database and open it again.
+
+Volume files written before V5 (the V4 format, with one CRC32 over the whole file checked at open) remain readable. Compaction rewrites them as V5 in the background, one V4 volume per table in each cycle on top of its other work, so a database moves to V5 over its first cycles after the upgrade without a separate step. Manifests are written as version 9, which records the table's id; versions 6 to 8 remain readable. Earlier versions of Stoolap cannot read V5 files or version 9 manifests. Once this version has written a manifest, which its first `CREATE TABLE` or checkpoint does, an earlier version refuses to open the database with an error that names the manifest version. Copy the database directory before upgrading if you may need to go back.
 
 ### Secondary Index Side Files
 
@@ -293,6 +299,8 @@ stoolap -d "file:///path/to/db" --restore
 stoolap -d "file:///path/to/db" --reset-volumes --restore
 ```
 
+A backup is read only by a restore. An open recovers from the volumes and the WAL alone, even when no table has a manifest left, for example after the last table was dropped. `--reset-volumes` without `--restore` therefore opens an empty database and leaves the backups in `snapshots/` for a later `--restore`. When no backup is complete (a table file or its `ddl-*.bin` is missing), `--restore` restores each table the newest backup lists from that table's newest file.
+
 ### Snapshot Files
 
 Snapshots are stored as binary files, organized per table:
@@ -318,8 +326,8 @@ The database lock file (`db.lock`) uses OS-level file locking (flock) to prevent
 
 When opening a database, Stoolap performs recovery automatically:
 
-1. **Load Manifests + Volumes**: For each table, load manifest.bin and cold volumes from `volumes/<table>/`
-2. **Migrate Legacy Snapshots** (v0.3.7 only): If `snapshots/` exists but `volumes/` does not, automatic migration runs (see below)
+1. **Load Manifests + Volumes**: For each table directory under `volumes/`, load manifest.bin and its cold volumes; the replay of the `CREATE TABLE` record that carries a directory's id gives it to its table
+2. **Migrate Legacy Snapshots** (v0.3.7 only): If no table has a manifest and `snapshots/` holds table snapshots but no backup files (`ddl-*.bin`, `manifest-*.json`), automatic migration runs (see below)
 3. **Replay WAL**: Apply operations logged after the checkpoint LSN
    - INSERT with row_id already in a volume: skip (idempotent)
    - INSERT with tombstoned row_id: apply to hot (post-seal UPDATE)
@@ -336,13 +344,37 @@ Recovery is transparent to the application.
 
 Databases created with Stoolap v0.3.7 or earlier used a different persistence format based on snapshot `.bin` files. When opening such a database for the first time with a newer version:
 
-1. The engine detects the `snapshots/` directory and the absence of `volumes/`
+1. The engine finds no manifest and a `snapshots/` directory without the files a backup writes
 2. All legacy snapshot data is loaded into the hot buffer
 3. The data is immediately sealed into immutable cold volumes in `volumes/<table>/`
 4. The old `snapshots/` directory and `snapshot_meta.bin` are removed
-5. On subsequent opens, only the volume-based format is used
+5. On subsequent opens, only the volume-based format is used, and the open after a clean close moves each table's directory to one named by its id
 
 Migration is automatic and one-time. You will see `[migration]` messages on stderr during this process. No user intervention is required.
+
+### Tables renamed by v0.4.0 or v0.4.1
+
+v0.4.0 and v0.4.1 recorded `ALTER TABLE ... RENAME COLUMN` without its place among the table's other column changes. Which volume column a name stands for is then not always known, and a release up to 0.5.1 could read a column's DEFAULT, or another column's values, for rows in a volume sealed before a later rename, drop or add; a compaction wrote that reading into the volume.
+
+The first open by a later release writes each volume of such a table again, once, under the names it is read by at that open, and clears the unordered history. From then on every column change of the table is kept in order, a rename keeps the column's values, and `ALTER TABLE ... MODIFY COLUMN` is accepted for it. The open takes time and disk space in proportion to the table's volumes, and the old volume files are removed when it is done. Nothing is rewritten at later opens.
+
+What to know before upgrading:
+
+- **The table keeps what it reads, right or wrong.** A row that already reads a DEFAULT in place of its own value keeps the DEFAULT. Before the open, the row's own value may still be in the old volume file; after it, it is not. A copy of the database directory taken before the upgrade is what keeps it.
+- **Indexes are not changed.** An index made before a rename by those releases is still listed under the column's old name and is not used for the new one, as before the upgrade. Drop it and create it again to use it.
+
+If the volumes cannot be written again (a full disk, for example) and every old one read whole, the table is opened read-only for that session: it is read as before, every statement that would change it fails with the error kind `table_read_only`, `PRAGMA RESTORE` is refused, and the other tables work. The next open tries again. If an old volume is missing or does not read, or the new manifest may or may not have been written, the table is unavailable for that session: no statement reads, writes or drops it, no file of it is removed, `PRAGMA VERIFY` reports none of its volumes `ok`, and the next open goes by the manifest that is on disk.
+
+### A DEFAULT kept as text
+
+Up to v0.4.2 an `ALTER TABLE ... ADD COLUMN` left in the WAL, every snapshot written before v0.3.7, and a v0.3.7 close kept a column's DEFAULT as its text, without the value the rows from before the column read. Those releases read the text back only when it was a plain literal; for an expression such as `2 + 3`, `UPPER('a')` or `CAST('2200-01-01' AS TIMESTAMP)` their rows read NULL after a reopen.
+
+A later release gives those rows the value `ADD COLUMN` computes from the text today, which is the value they read in the session that added the column: `5`, `'A'`, `2200-01-01`. The value is computed once at the open and kept by the next checkpoint. A plain literal is read as before.
+
+Two cases keep NULL:
+
+- **A DEFAULT whose value depends on when it is computed**, such as `NOW()`, `CURRENT_TIMESTAMP` or `RANDOM()`. Its value at the add is not known, and the time of the open would be another value. A row written afterwards still takes the DEFAULT as it is written.
+- **A row the older release already wrote with NULL.** Once such a database was opened by that release and checkpointed or closed, the release wrote NULL into the rows themselves, and that is the value they keep. `UPDATE t SET c = <value> WHERE c IS NULL` gives them a value.
 
 ### Crash Safety
 
@@ -463,7 +495,7 @@ A persistent database creates this directory structure:
     wal_NNNNNN.log                     # WAL segment files
     checkpoint.meta                    # WAL truncation metadata
   volumes/
-    table_name/
+    <table id>/
       vol_XXXXXXXXXXXXXXXX.vol         # Sealed cold segment
       manifest.bin                     # Segment metadata (volumes, tombstones, checkpoint LSN)
   snapshots/                           # Created by PRAGMA SNAPSHOT (backup)
@@ -490,6 +522,12 @@ A volume that the manifest lists holds rows that exist nowhere else once the WAL
 ```bash
 stoolap -d "file:///path/to/db" --reset-volumes --restore
 ```
+
+Two cases differ. A table in which v0.4.0 or v0.4.1 renamed a column, and whose volumes were not yet written again, is not removed by `DROP TABLE` while a volume of it is missing or does not read: its files are kept as they are (see [Tables renamed by v0.4.0 or v0.4.1](#tables-renamed-by-v040-or-v041)). And a volume written up to 0.5.1 whose TIMESTAMP block does not read when the open checks its times leaves that table unavailable in the same way, instead of failing the open.
+
+### Missing Manifest
+
+A table created with an id has a `manifest.bin` from its creation on. If, after the WAL is replayed, a table the catalog holds has no manifest in its directory, or no directory, its sealed rows are gone, and the open fails with an error that names the table and the path instead of opening the table empty. The volume files left in the directory are kept. Recover with `--reset-volumes --restore` from a snapshot as above.
 
 ### Disk Full
 

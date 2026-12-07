@@ -21,6 +21,13 @@ ON CONFLICT (conflict_column1, ...) DO UPDATE SET
     column1 = EXCLUDED.column1,
     column2 = expression;
 
+-- Update only the conflicting rows the WHERE keeps
+INSERT INTO table_name (column1, column2, ...)
+VALUES (value1, value2, ...)
+ON CONFLICT (conflict_column1, ...) DO UPDATE SET
+    column1 = EXCLUDED.column1
+WHERE condition;
+
 -- Skip duplicates silently
 INSERT INTO table_name (column1, column2, ...)
 VALUES (value1, value2, ...)
@@ -45,6 +52,8 @@ ON DUPLICATE KEY UPDATE
 Both styles are triggered when:
 - A primary key conflict occurs
 - A unique index conflict occurs (single or composite)
+
+The proposed row is checked before its conflict is looked for. A row the table refuses, such as one with NULL in a NOT NULL column, fails the statement even when its key already exists, so `DO UPDATE` and `DO NOTHING` never run for it. A plain INSERT of such a row fails with the row's own error, not with the key conflict. This holds whether the existing row is still in memory or already in a frozen volume.
 
 ## EXCLUDED Pseudo-Table
 
@@ -220,4 +229,10 @@ ON DUPLICATE KEY UPDATE val = EXCLUDED.val;
 
 5. **Conflict target**: The column list in ON CONFLICT (...) is optional for DO NOTHING. For DO UPDATE SET, it documents which constraint you expect to conflict on.
 
+   A `WHERE` after `DO UPDATE SET` reads the existing row by its column names and the proposed one through `EXCLUDED`. A conflicting row for which it is FALSE or NULL keeps its values, and the statement neither counts it among the rows affected nor returns it by `RETURNING`: `INSERT INTO t VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v WHERE EXCLUDED.v > t.v` changes row 1 only when 5 is greater than its `v`. `ON DUPLICATE KEY UPDATE` takes no `WHERE`.
+
 6. **One row met more than once**: The rows of one statement are applied in order, each against the table as the earlier rows left it, so a later row may conflict with a row an earlier one inserted or updated. `ON DUPLICATE KEY UPDATE` updates that row again: `INSERT INTO t VALUES (1, 'a'), (1, 'b') ON DUPLICATE KEY UPDATE v = 'b'` leaves `v = 'b'`. `ON CONFLICT (...) DO UPDATE` refuses it: `INSERT INTO t VALUES (1, 'a'), (1, 'b') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v` fails with `ON CONFLICT DO UPDATE cannot affect a row a second time in one statement` and writes nothing. `ON CONFLICT DO NOTHING` skips the later row. Subqueries in the statement still read the tables as the statement found them (see [Subqueries in ON CONFLICT]({% link _docs/sql-features/subqueries.md %}#subqueries-in-on-conflict)).
+
+7. **A key another transaction commits first**: another transaction can commit one of the statement's keys after the statement read the table and before it commits. Outside a transaction, `DO UPDATE` and `ON DUPLICATE KEY UPDATE` then run the statement once more, when the key is one the conflict target names; the second run reads the tables again and evaluates its expressions, functions included, again. `DO NOTHING`, and a key the conflict target does not name, fail with the constraint error and write none of the statement's rows, as does a second run that meets the same race. Inside a transaction, the COMMIT fails with the constraint error and the transaction is rolled back. If the other transaction's insert or delete of that primary key is still committing and its row is in memory, the commit fails with a write conflict instead, which may be retried. A row a bulk load such as `COPY` writes straight into a volume, or a `UNIQUE` column's value, that another transaction is still committing can fail with the constraint error instead.
+
+8. **A key another transaction is committing**: when the statement meets a key whose row another transaction is committing but has not yet committed, or rolled back after the statement looked the key up, it fails with a write conflict, which may be retried, instead of counting the key as taken: `DO NOTHING` does not skip it and `DO UPDATE` does not update it. When the conflict target names columns, an index of the table created, dropped or rebuilt, or a column of one renamed, while the statement handles a unique key conflict makes it fail with `SchemaChanged`, which may be retried as well; without a target every unique key conflict is handled, whichever index raised it.

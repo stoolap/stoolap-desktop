@@ -160,6 +160,52 @@ SELECT generate_series('2024-01-01', '2024-01-03', '1 day');
 -- Returns: '["2024-01-01T00:00:00+00:00", "2024-01-02T00:00:00+00:00", "2024-01-03T00:00:00+00:00"]'
 ```
 
+## JSON_EACH
+
+Returns one row per element of a JSON array or member of a JSON object.
+
+### Syntax
+
+```sql
+JSON_EACH(json)
+JSON_EACH(json, path)
+```
+
+**Return value:** a table with three columns:
+
+| Column | Description |
+|--------|-------------|
+| `key` | The element's index (INTEGER, from 0) for an array, the member's name (TEXT) for an object, NULL for any other value |
+| `value` | The element or member, as JSON (a string keeps its quotes) |
+| `type` | Its kind, as `JSON_TYPE` names it: `object`, `array`, `string`, `number`, `boolean` or `null` |
+
+`KEY` is a reserved word, so the column is written quoted (`"key"`), qualified (`j.key`) or renamed with a column alias.
+
+```sql
+SELECT "key", value, type FROM JSON_EACH('[10, "a", null]');
+-- 0 | 10    | number
+-- 1 | "a"   | string
+-- 2 | null  | null
+
+SELECT j.key, j.value FROM JSON_EACH('{"b": 2, "a": 1}') AS j;
+-- a | 1
+-- b | 2
+
+-- At a path, in the syntax JSON_EXTRACT takes
+SELECT value FROM JSON_EACH('{"tags": ["x", "y"]}', '$.tags');
+-- "x"
+-- "y"
+
+-- From a parameter; JSON_EXTRACT with the path '$' reads a value as SQL
+SELECT SUM(JSON_EXTRACT(value, '$')) FROM JSON_EACH($1);
+```
+
+- An object's members come in name order.
+- A value that is neither an array nor an object gives one row with a NULL `key`.
+- A NULL document or path, or a path that names nothing in the document, gives no rows.
+- A document that is not valid JSON, or a path that does not parse, is an error.
+- The arguments are constants, parameters or expressions over them. A column of a table in the same `FROM` (`FROM t, JSON_EACH(t.doc)`) is not visible to the function yet.
+
 ## Using with SQL Clauses
 
 ### WHERE
@@ -307,6 +353,7 @@ ORDER BY x, y;
 - **Auto-detect direction**: When `step` is omitted, the function automatically determines the direction. For integers and floats, it uses `+1` or `-1`. For timestamps, it uses `+1 day` or `-1 day`.
 - **Direction mismatch**: If the step goes in the opposite direction from start to stop (e.g., `generate_series(1, 5, -1)`), an empty result is returned. This follows PostgreSQL behavior.
 - **Zero step**: A step of zero is an error.
-- **Safety limit**: A call generates at most 10,000,000 rows, to prevent out-of-memory conditions. A series longer than that is an error, never a shorter answer, unless the query needs fewer rows: a `LIMIT` the query can hand to the series, a `WHERE` range on its value, or a `WHERE` that keeps no row.
+- **Rows made as they are read**: The series makes each row when the query reads it and holds none of them, so `COUNT(*)`, `SUM(value)` or a `WHERE` over a long series holds only the rows the query keeps.
+- **Safety limit**: A call generates at most 10,000,000 rows. A series longer than that is an error before its first row, never a shorter answer, unless the query needs fewer rows: a `LIMIT` the query can hand to the series, a `WHERE` range on its value, or a `WHERE` that keeps no row.
 - **Case insensitive**: `GENERATE_SERIES`, `generate_series`, and `Generate_Series` all work.
 - **Calendar months**: A `month` or `year` step moves the calendar. Each value is the start moved by a whole number of steps, so a day clamped in a short month does not carry over to the next value.
